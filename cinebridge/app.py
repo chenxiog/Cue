@@ -51,6 +51,10 @@ from .core import (
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
+from .quark import QuarkDrive, QuarkUpstreamError
+from .quark import qr_image as quark_qr_image
+from .quark import qr_poll as quark_qr_poll
+from .quark import qr_start as quark_qr_start
 
 
 class DemoModeBlocked(Exception):
@@ -387,13 +391,13 @@ class Model(BaseModel):
 class Connection(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
-    kind: Literal["alist", "json", "cd2", "gateway", "p115"]
+    kind: Literal["alist", "json", "cd2", "gateway", "p115", "quark"]
     config: dict[str, str]
     enabled: bool = True
 
 
 class CueModeBody(Model):
-    mode: Literal["115", "magnet"]
+    mode: Literal["115", "quark", "magnet"]
     setup_done: bool = True
 
 
@@ -417,6 +421,22 @@ class QrPollBody(Model):
 class P115FolderBody(Model):
     root: str = Field(min_length=1, max_length=300)
     create: bool = False
+
+
+class QuarkCookieBody(Model):
+    cookie: str = Field(min_length=8, max_length=16384)
+    root: str = "/Cue影音"
+
+
+class QuarkQrPollBody(Model):
+    token: str = Field(min_length=8, max_length=128)
+    root: str = "/Cue影音"
+
+
+class QuarkShareBody(Model):
+    url: str = Field(min_length=8, max_length=2000)
+    title: str = Field(default="", max_length=200)
+    passcode: str = Field(default="", max_length=16)
 
 
 class ShortcutBody(BaseModel):
@@ -514,6 +534,13 @@ def create_app(
         default_gw = ""
 
     engine = Engine(store, default_gateway=default_gw)
+
+    def _drive_adapter(connection):
+        if connection["kind"] == "p115":
+            return P115Direct(connection["config"])
+        if connection["kind"] == "quark":
+            return QuarkDrive(connection["config"])
+        return CD2(connection["config"])
 
     def _guard_demo():
         if is_demo:
@@ -823,6 +850,10 @@ def create_app(
     async def validation_error(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @app.exception_handler(QuarkUpstreamError)
+    async def quark_upstream_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=getattr(exc, "status_code", 502) or 502)
+
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         # Framework defaults echo invalid input, potentially including supplied credentials.
@@ -893,6 +924,10 @@ def create_app(
             if set(cfg) - {"cookie", "root", "account", "uid"}:
                 raise ValueError("不支持的 115 配置字段")
             cfg["root"] = normalize_cloud_path(cfg.get("root"), default="/Cue影音")
+        elif body.kind == "quark":
+            if set(cfg) - {"cookie", "root", "account", "uid"}:
+                raise ValueError("不支持的夸克配置字段")
+            cfg["root"] = normalize_cloud_path(cfg.get("root"), default="/Cue影音")
         else:
             if set(cfg) - {"url", "token", "root", "strip_prefix", "username", "password"}:
                 raise ValueError("不支持的连接配置字段")
@@ -924,6 +959,11 @@ def create_app(
                 info = adapter.user_info()
                 rem = f"，剩余空间 {info['space_remain']}" if info.get("space_remain") else ""
                 return {"ok": True, "message": f"已连上 115（{info['account']}）{rem}"}
+            if c["kind"] == "quark":
+                adapter = QuarkDrive(c["config"])
+                info = adapter.user_info()
+                rem = f"，剩余空间 {info['space_remain']}" if info.get("space_remain") else ""
+                return {"ok": True, "message": f"已连上夸克（{info['account']}）{rem}"}
             if c["kind"] == "cd2":
                 adapter = CD2(c["config"])
                 entries = adapter.ls(c["config"].get("root", "/"))
@@ -931,6 +971,8 @@ def create_app(
             adapter = engine.source(c)
             adapter.search("__cinebridge_connection_test__")
             return {"ok": True, "message": "资源源可访问"}
+        except QuarkUpstreamError:
+            raise
         except Exception as exc:
             msg = str(exc) if is_safe_user_error(exc) else "连接测试失败，请检查网络与登录状态"
             raise ValueError(msg) from None
@@ -1036,12 +1078,12 @@ def create_app(
         _guard_demo()
         c = store.connection(connection_id, private=True)
         if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-            raise ValueError("请先连接 115 网盘")
+            raise ValueError("请先连接网盘")
         root = posixpath.normpath(c["config"].get("root", "/"))
         requested = posixpath.normpath(path or root)
         if requested != root and not requested.startswith(root.rstrip("/") + "/"):
             raise ValueError("只能浏览已配置的片库目录")
-        adapter = P115Direct(c["config"]) if c["kind"] == "p115" else CD2(c["config"])
+        adapter = _drive_adapter(c)
         try:
             items = adapter.ls(requested)
             items = sorted(items, key=lambda f: (not f["is_dir"], f["name"].casefold()))
@@ -1052,7 +1094,7 @@ def create_app(
                 "items": items,
             }
         except Exception:
-            raise ValueError("片库暂时无法读取，请检查 115 连接") from None
+            raise ValueError("片库暂时无法读取，请检查网盘连接") from None
         finally:
             adapter.close()
 
@@ -1067,7 +1109,7 @@ def create_app(
             if body.auto_download:
                 c = store.connection(body.downloader_id)
                 if not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
-                    raise ValueError("自动下载需要已启用的 115 连接")
+                    raise ValueError("自动下载需要已启用的网盘连接")
             if body.id:
                 old = store.subscription(body.id)
                 if not old:
@@ -1218,11 +1260,55 @@ def create_app(
             final_resp = poster_response(path)
             return final_resp or JSONResponse({"detail": "海报暂时无法获取"}, status_code=502)
 
-    def _active_drive(conns_list=None):
+    def _drive_conns(conns_list=None, kinds=None):
         all_conns = conns_list if conns_list is not None else store.connections()
-        conns = [c for c in all_conns if c["kind"] in DRIVE_KINDS and c["enabled"]]
+        allowed = kinds or DRIVE_KINDS
+        return [c for c in all_conns if c["kind"] in allowed and c["enabled"]]
+
+    def _active_drive(conns_list=None):
+        conns = _drive_conns(conns_list)
+        mode = store.get_setting("mode", "")
+        if mode == "quark":
+            quarks = [c for c in conns if c["kind"] == "quark"]
+            if quarks:
+                return quarks[0]
         p115s = [c for c in conns if c["kind"] == "p115"]
-        return p115s[0] if p115s else (conns[0] if conns else None)
+        if p115s:
+            return p115s[0]
+        rest = [c for c in conns if c["kind"] != "quark"]
+        if rest:
+            return rest[0]
+        quarks = [c for c in conns if c["kind"] == "quark"]
+        return quarks[0] if quarks else None
+
+    def _bind_quark_connection(cookie: str, account: str, uid: str, root: str):
+        root = normalize_cloud_path(root, default="/Cue影音")
+        existing = [c for c in store.connections() if c["kind"] == "quark"]
+        cid = existing[0]["id"] if existing else "quark-direct"
+        conn = store.save_connection(
+            {
+                "id": cid,
+                "name": f"夸克 · {account}",
+                "kind": "quark",
+                "config": {
+                    "cookie": cookie,
+                    "account": account,
+                    "uid": uid,
+                    "root": root,
+                },
+                "enabled": True,
+            }
+        )
+        store.set_setting("mode", "quark")
+        store.set_setting("setup_done", "1")
+        subs = store.subscriptions()
+        has_sub = bool(subs)
+        for old_sub in subs:
+            sub = dict(old_sub)
+            sub["auto_download"] = True
+            sub["downloader_id"] = cid
+            store.save_subscription(sub)
+        return conn, cid, has_sub
 
     shortcut_file = Path(__file__).parent / "shortcuts" / "cue.shortcut"
     lan_ip_cache: dict[str, object] = {"ts": 0.0, "ip": ""}
@@ -1293,6 +1379,7 @@ def create_app(
                 "mode": "magnet",
                 "setup_done": True,
                 "has_115": False,
+                "has_quark": False,
                 "has_source": has_source,
                 "drive": None,
                 "sources": [],
@@ -1305,10 +1392,12 @@ def create_app(
         conns = store.connections()
         sources = [c for c in conns if c["kind"] not in DRIVE_KINDS and c["enabled"]]
         drive = _active_drive(conns)
+        has_115 = bool(_drive_conns(conns, ("p115", "cd2")))
+        has_quark = bool(_drive_conns(conns, ("quark",)))
         subs = store.subscriptions()
         mode = store.get_setting("mode", "")
         if not mode:
-            mode = "115" if drive else ""
+            mode = "115" if has_115 else ("quark" if has_quark else "")
         setup_done = store.get_setting("setup_done", "") == "1" or bool(drive) or mode == "magnet"
         wl = []
         for row in store.watchlist():
@@ -1323,9 +1412,10 @@ def create_app(
             "lan_url": _compute_lan_url(request),
             "remote_password_enabled": store.has_remote_password(),
             "is_external_request": _is_external,
-            "mode": mode or ("115" if drive else "magnet"),
+            "mode": mode or ("115" if has_115 else ("quark" if has_quark else "magnet")),
             "setup_done": setup_done,
-            "has_115": bool(drive),
+            "has_115": has_115,
+            "has_quark": has_quark,
             "has_source": has_source,
             "drive": drive,
             "sources": sources,
@@ -1390,7 +1480,7 @@ def create_app(
             drive = _active_drive()
             for old_sub in store.subscriptions():
                 sub = dict(old_sub)
-                if body.mode == "115" and drive:
+                if body.mode in ("115", "quark") and drive:
                     sub["auto_download"] = True
                     sub["downloader_id"] = drive["id"]
                     promote_drive_id = drive["id"]
@@ -1408,8 +1498,10 @@ def create_app(
         uid = extract_douban_user_id(body.input)
         with engine.lock:
             drive = _active_drive()
-            mode = store.get_setting("mode", "") or ("115" if drive else "magnet")
-            auto_dl = bool(drive) and mode == "115"
+            mode = store.get_setting("mode", "") or (
+                "115" if drive and drive.get("kind") != "quark" else ("quark" if drive else "magnet")
+            )
+            auto_dl = bool(drive) and mode in ("115", "quark")
             subs = store.subscriptions()
             if subs and subs[0]["user_id"] == uid:
                 sub = store.save_subscription(
@@ -1458,8 +1550,21 @@ def create_app(
         _guard_demo()
         with engine.lock:
             store.unbind_p115()
-            if not _active_drive():
+            if not _drive_conns(kinds=("p115", "cd2", "quark")):
                 store.set_setting("mode", "magnet")
+            elif store.get_setting("mode", "") == "115" and _drive_conns(kinds=("quark",)):
+                store.set_setting("mode", "quark")
+        return cue_state(request)
+
+    @app.delete("/api/cue/quark")
+    def cue_unbind_quark(request: Request):
+        _guard_demo()
+        with engine.lock:
+            store.unbind_quark()
+            if not _drive_conns(kinds=("p115", "cd2", "quark")):
+                store.set_setting("mode", "magnet")
+            elif store.get_setting("mode", "") == "quark" and _drive_conns(kinds=("p115", "cd2")):
+                store.set_setting("mode", "115")
         return cue_state(request)
 
     @app.post("/api/115/qr/start")
@@ -1517,13 +1622,13 @@ def create_app(
     @app.get("/api/115/folders")
     def api_115_folders(path: str = "/"):
         _guard_demo()
-        drive = _active_drive()
+        drives = _drive_conns(kinds=("p115", "cd2"))
+        drive = drives[0] if drives else None
         if not drive:
             raise ValueError("尚未绑定 115 网盘")
         full = store.connection(drive["id"], private=True)
         norm_path = normalize_cloud_path(path, default="/")
-        is_p115 = full["kind"] == "p115"
-        adapter = P115Direct(full["config"]) if is_p115 else CD2(full["config"])
+        adapter = _drive_adapter(full)
         try:
             raw_items = (
                 adapter.ls_dirs(norm_path) if hasattr(adapter, "ls_dirs") else adapter.ls(norm_path)
@@ -1537,7 +1642,8 @@ def create_app(
     @app.post("/api/115/folder")
     def api_115_set_folder(body: P115FolderBody):
         _guard_demo()
-        drive = _active_drive()
+        drives = _drive_conns(kinds=("p115", "cd2"))
+        drive = drives[0] if drives else None
         if not drive:
             raise ValueError("尚未绑定 115 网盘")
         root = normalize_cloud_path(body.root, default="/Cue影音")
@@ -1545,7 +1651,7 @@ def create_app(
         if not full or full.get("broken"):
             raise ValueError("115 连接无效，请重新扫码绑定")
         if body.create:
-            adapter = P115Direct(full["config"]) if full["kind"] == "p115" else CD2(full["config"])
+            adapter = _drive_adapter(full)
             try:
                 adapter.prepare(root)
             finally:
@@ -1558,6 +1664,120 @@ def create_app(
             return store.save_connection(
                 {"id": latest["id"], "name": latest["name"], "kind": latest["kind"], "config": cfg, "enabled": True}
             )
+
+    def _quark_drive_or_error():
+        drives = _drive_conns(kinds=("quark",))
+        if not drives:
+            raise ValueError("尚未绑定夸克网盘")
+        full = store.connection(drives[0]["id"], private=True)
+        if not full or full.get("broken"):
+            raise ValueError("夸克连接无效，请重新绑定")
+        return full
+
+    @app.post("/api/quark/cookie")
+    def api_quark_cookie(body: QuarkCookieBody):
+        _guard_demo()
+        from .quark import normalize_quark_cookie
+
+        cookie = normalize_quark_cookie(body.cookie)
+        adapter = QuarkDrive({"cookie": cookie, "root": body.root})
+        try:
+            info = adapter.user_info()
+            cookie = getattr(adapter, "cookie", cookie)
+        except QuarkUpstreamError:
+            raise
+        except Exception as exc:
+            msg = str(exc) if is_safe_user_error(exc) else "夸克 Cookie 无效或已过期，请重新登录后复制"
+            raise ValueError(msg) from None
+        finally:
+            adapter.close()
+        with engine.lock:
+            conn, cid, has_sub = _bind_quark_connection(
+                cookie, str(info.get("account") or "我的夸克"), str(info.get("uid") or ""), body.root
+            )
+        if has_sub:
+            engine.promote_ready_magnets_to_drive(cid)
+            engine.trigger_search_async()
+        return {"ok": True, "account": info.get("account") or "我的夸克", "connection": conn}
+
+    @app.post("/api/quark/qr/start")
+    def api_quark_qr_start():
+        _guard_demo()
+        tok = quark_qr_start()
+        tok["image_url"] = f"/api/quark/qr/image?token={tok['token']}"
+        return tok
+
+    @app.get("/api/quark/qr/image")
+    def api_quark_qr_image(token: str):
+        _guard_demo()
+        svg = quark_qr_image(token)
+        return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/quark/qr/poll")
+    def api_quark_qr_poll(body: QuarkQrPollBody):
+        _guard_demo()
+        res = quark_qr_poll(body.token)
+        if res.get("state") != "confirmed":
+            return {k: v for k, v in res.items() if k != "cookie"}
+        with engine.lock:
+            conn, cid, has_sub = _bind_quark_connection(
+                res["cookie"], res.get("account") or "我的夸克", res.get("user_id") or "", body.root
+            )
+        if has_sub:
+            engine.promote_ready_magnets_to_drive(cid)
+            engine.trigger_search_async()
+        return {"state": "confirmed", "account": res.get("account") or "我的夸克", "connection": conn}
+
+    @app.get("/api/quark/folders")
+    def api_quark_folders(path: str = "/"):
+        _guard_demo()
+        full = _quark_drive_or_error()
+        norm_path = normalize_cloud_path(path, default="/")
+        adapter = QuarkDrive(full["config"])
+        try:
+            items = [x for x in adapter.ls_dirs(norm_path) if x.get("is_dir")]
+            items.sort(key=lambda x: x["name"].casefold())
+            return {"path": norm_path, "current_root": full["config"].get("root", "/Cue影音"), "folders": items}
+        finally:
+            adapter.close()
+
+    @app.post("/api/quark/folder")
+    def api_quark_set_folder(body: P115FolderBody):
+        _guard_demo()
+        full = _quark_drive_or_error()
+        root = normalize_cloud_path(body.root, default="/Cue影音")
+        if body.create:
+            adapter = QuarkDrive(full["config"])
+            try:
+                adapter.prepare(root)
+            finally:
+                adapter.close()
+        with engine.lock:
+            latest = store.connection(full["id"], private=True)
+            if not latest or latest.get("broken"):
+                raise ValueError("夸克连接已解绑或变更，请重新保存")
+            cfg = dict(latest["config"], root=root)
+            return store.save_connection(
+                {"id": latest["id"], "name": latest["name"], "kind": latest["kind"], "config": cfg, "enabled": True}
+            )
+
+    @app.post("/api/quark/share")
+    def api_quark_share(body: QuarkShareBody):
+        _guard_demo()
+        from .quark import parse_quark_share
+
+        url = body.url.strip()
+        if body.passcode and "pwd=" not in url:
+            url = url + ("&" if "?" in url else "?") + "pwd=" + body.passcode.strip()
+        parse_quark_share(url)
+        try:
+            task = engine.enqueue_share(url, body.title)
+            engine.wake()
+            return task
+        except Exception as exc:
+            if is_safe_user_error(exc):
+                raise ValueError(str(exc)) from None
+            raise ValueError("无法提交夸克分享，请检查链接和登录状态") from None
 
     @app.post("/api/cue/shortcut")
     async def api_cue_shortcut(request: Request, format: str = "json"):
@@ -1654,18 +1874,20 @@ def create_app(
             saved_mode = "" if is_demo else store.get_setting("mode", "")
             mode = "magnet" if is_demo else (saved_mode or ("115" if drive else "magnet"))
 
-            if not is_demo and auto_enq and mode == "115" and drive:
+            if not is_demo and auto_enq and mode in ("115", "quark") and drive:
                 try:
                     task = engine.enqueue_resource(chosen["id"], drive["id"])
                     engine.wake()
                 except Exception as exc:
-                    return _err_out(str(exc) if is_safe_user_error(exc) else "提交 115 离线任务失败")
-                msg = f"已自动入库 115：《{clean_title}》（{res_label}）"
+                    fail = "提交夸克离线任务失败" if mode == "quark" else "提交 115 离线任务失败"
+                    return _err_out(str(exc) if is_safe_user_error(exc) else fail)
+                dest = "夸克" if mode == "quark" else "115"
+                msg = f"已自动入库 {dest}：《{clean_title}》（{res_label}）"
                 if as_text:
                     return Response(msg, media_type="text/plain; charset=utf-8")
                 return {
                     "ok": True,
-                    "action": "queued_115",
+                    "action": "queued_quark" if mode == "quark" else "queued_115",
                     "query": matched_query,
                     "title": clean_title,
                     "resource_name": chosen.get("name") or clean_title,
@@ -1730,7 +1952,11 @@ def create_app(
             "connections": [
                 {
                     "kind": c["kind"],
-                    "name": "115 网盘" if c["kind"] == "p115" else c["name"],
+                    "name": (
+                        "115 网盘"
+                        if c["kind"] == "p115"
+                        else ("夸克网盘" if c["kind"] == "quark" else c["name"])
+                    ),
                     "enabled": bool(c["enabled"]),
                     "root": c["config"].get("root", ""),
                 }
