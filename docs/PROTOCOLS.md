@@ -3,6 +3,7 @@
 The application is an independent implementation. No private program source,
 credentials, resource index, protobuf module or configuration was imported.
 
+- Quark Drive uses the user's own cookie session against `drive.quark.cn` and `pan.quark.cn`. Directory listing, folder creation, share transfer, and task polling follow the public web request shapes. Magnet offline parse/submit uses the documented `wg` AES envelope. This repository does not ship shared Quark cookies or a private relay.
 - CloudDrive2 official developer guide: https://www.clouddrive2.com/api/CloudDrive2_gRPC_API_Guide.html
 - Published CD2 wire schema: https://www.clouddrive2.com/api/clouddrive.proto
 - AList filesystem API: https://alistgo.com/guide/api/fs

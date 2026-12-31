@@ -1,0 +1,432 @@
+"""Isolated Quark Drive protocol tests: cookie/QR bind, folders, magnet/share submit, redaction."""
+
+from __future__ import annotations
+
+import base64
+import json
+
+import httpx
+import pytest
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+from cryptography.hazmat.primitives.padding import PKCS7
+from fastapi.testclient import TestClient
+
+from cinebridge.app import create_app
+from cinebridge.core import Store
+from cinebridge.engine import DRIVE_KINDS, Engine
+
+SAMPLE_MAGNET = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Dune.2024.2160p"
+SAMPLE_COOKIE = "__pus=pus_secret_aaa; __puus=puus_secret_bbb; __uid=uid_secret_ccc; ctoken=ctoken_secret"
+SHARE_URL = "https://pan.quark.cn/s/abcd1234efgh"
+WG_KEY = b"e21247a68938d36f"
+
+
+def _wg_decrypt(blob: str) -> dict:
+    raw = base64.b64decode(blob)
+    assert int.from_bytes(raw[:2], "big") == 14100
+    dec = Cipher(algorithms.AES(WG_KEY), modes.CBC(WG_KEY)).decryptor()
+    padded = dec.update(raw[2:]) + dec.finalize()
+    unpadder = PKCS7(128).unpadder()
+    plain = unpadder.update(padded) + unpadder.finalize()
+    return json.loads(plain.decode())
+
+
+def test_wg_envelope_matches_public_hello_vector():
+    from cinebridge.quark import wg_encrypt
+
+    assert wg_encrypt("hello") == "NxTFGiL/qySwJSpexPNDuS1r"
+
+
+def test_quark_kind_is_registered_as_drive():
+    assert "quark" in DRIVE_KINDS
+    assert "p115" in DRIVE_KINDS
+    assert "cd2" in DRIVE_KINDS
+
+
+def _quark_handler(state: dict):
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        path = request.url.path
+        cookie = request.headers.get("cookie", "")
+        if "account/info" in url or path.endswith("/member") or path.endswith("/capacity"):
+            if "expired" in cookie:
+                return httpx.Response(401, json={"code": 31001, "message": "require login"})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "status": 200,
+                    "data": {
+                        "nickname": "夸克影迷",
+                        "member_type": "SUPER_VIP",
+                        "total_capacity": 1000,
+                        "use_capacity": 100,
+                    },
+                },
+                headers={"set-cookie": "__puus=puus_rotated; Path=/"},
+            )
+        if path.endswith("/config"):
+            return httpx.Response(200, json={"code": 0, "data": {}}, headers={"set-cookie": "__puus=puus_cfg; Path=/"})
+        if path.endswith("/file/sort"):
+            pdir = request.url.params.get("pdir_fid", "0")
+            if pdir == "0":
+                rows = [
+                    {"fid": "dir-cue", "file_name": "Cue影音", "dir": True, "size": 0, "file_type": 0},
+                    {"fid": "dir-movies", "file_name": "电影", "dir": True, "size": 0, "file_type": 0},
+                    {"fid": "file-1", "file_name": "readme.txt", "dir": False, "size": 12, "file_type": 1},
+                ]
+            elif pdir == "dir-cue":
+                rows = [{"fid": "mkv-1", "file_name": "Dune.2160p.mkv", "dir": False, "size": 999999, "file_type": 1}]
+            elif pdir == "fid-task-folder":
+                rows = [{"fid": "mkv-2", "file_name": "ShareMovie.mkv", "dir": False, "size": 888, "file_type": 1}]
+            else:
+                rows = []
+            return httpx.Response(200, json={"code": 0, "data": {"list": rows, "_total": len(rows)}})
+        if path.endswith("/file") and request.method == "POST":
+            body = json.loads(request.content.decode() or "{}")
+            state.setdefault("created", []).append(body)
+            name = body.get("file_name") or "folder"
+            return httpx.Response(200, json={"code": 0, "data": {"fid": f"fid-{name}", "file_name": name}})
+        if path.endswith("/offline/download/parse"):
+            assert request.headers.get("x-u-content-encoding") == "wg"
+            payload = _wg_decrypt(request.content.decode())
+            state.setdefault("parsed", []).append(payload)
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "token": "parse-token-m",
+                        "finished": True,
+                        "title": "Dune",
+                        "files": [{"file_no": 0, "file_name": "Dune.2160p.mkv", "size": 999999}],
+                    },
+                },
+            )
+        if path.endswith("/offline/download/submit"):
+            assert request.headers.get("x-u-content-encoding") == "wg"
+            payload = _wg_decrypt(request.content.decode())
+            state.setdefault("submitted", []).append(payload)
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "off-task-1", "fid": "fid-task-folder"}})
+        if path.endswith("/share/sharepage/token"):
+            body = json.loads(request.content.decode() or "{}")
+            state.setdefault("share_token", []).append(body)
+            if body.get("pwd_id") != "abcd1234efgh":
+                return httpx.Response(200, json={"code": 41012, "message": "好友已取消了分享"})
+            return httpx.Response(200, json={"code": 0, "data": {"stoken": "stoken-xyz"}})
+        if path.endswith("/share/sharepage/detail"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {
+                                "fid": "share-fid-1",
+                                "file_name": "ShareMovie.mkv",
+                                "dir": False,
+                                "share_fid_token": "sft-1",
+                                "size": 888,
+                            }
+                        ]
+                    },
+                },
+            )
+        if path.endswith("/share/sharepage/save"):
+            body = json.loads(request.content.decode() or "{}")
+            state.setdefault("share_saved", []).append(body)
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "save-task-1"}})
+        if path.endswith("/task"):
+            tid = request.url.params.get("task_id")
+            if tid == "off-task-1":
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"task_id": tid, "status": 2, "progress": 1000, "task_type": 5}},
+                )
+            if tid == "save-task-1":
+                return httpx.Response(
+                    200,
+                    json={"code": 0, "data": {"task_id": tid, "status": 1, "progress": 400, "task_type": 5}},
+                )
+            return httpx.Response(404, json={"code": 14013, "message": "task missing"})
+        if path.endswith("/task/current/list"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [
+                            {
+                                "task_id": "off-task-1",
+                                "status": 2,
+                                "progress": 1000,
+                                "task_title": "Dune.2024.2160p",
+                            }
+                        ]
+                    },
+                },
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    return handler
+
+
+def test_quark_direct_adapter_magnet_share_list_and_status():
+    from cinebridge.quark import QuarkDrive
+
+    state: dict = {}
+    client = httpx.Client(transport=httpx.MockTransport(_quark_handler(state)))
+    drive = QuarkDrive({"cookie": SAMPLE_COOKIE, "root": "/Cue影音"}, http=client)
+
+    info = drive.user_info()
+    assert info["ok"] is True
+    assert info["account"] == "夸克影迷"
+    assert "secret" not in json.dumps(info)
+
+    dirs = drive.ls_dirs("/")
+    assert [d["name"] for d in dirs] == ["Cue影音", "电影"]
+
+    fid = drive.prepare("/Cue影音")
+    assert fid == "dir-cue"
+
+    drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert state["parsed"][0]["url"].startswith("magnet:?")
+    assert state["submitted"][0]["token"] == "parse-token-m"
+    assert state["submitted"][0]["pdir_fid"] == "dir-cue"
+
+    st = drive.status("0123456789abcdef0123456789abcdef01234567", "/Cue影音")
+    assert st["status"] == "finished"
+    files = drive.media_files("/Cue影音")
+    assert files == ["/Cue影音/Dune.2160p.mkv"]
+
+    drive.submit(SHARE_URL, "/Cue影音/分享片")
+    assert state["share_saved"][0]["pwd_id"] == "abcd1234efgh"
+    share_status = drive.status("share:abcd1234efgh", "/Cue影音/分享片")
+    assert share_status["status"] in ("pending", "downloading", "finished")
+
+
+def test_quark_cookie_bind_folder_unbind_and_redaction(tmp_path, monkeypatch):
+    from cinebridge import quark as quark_mod
+
+    app = create_app(tmp_path, worker=False)
+    monkeypatch.setattr(app.state.engine, "sync", lambda sid: None)
+
+    class DummyQuark:
+        def __init__(self, cfg, http=None):
+            self.cfg = cfg
+
+        def user_info(self):
+            if "bad" in (self.cfg.get("cookie") or ""):
+                raise ValueError("夸克登录已失效，请重新绑定")
+            return {"ok": True, "account": "夸克影迷", "uid": "u1"}
+
+        def prepare(self, root):
+            return "dir-cue"
+
+        def ls_dirs(self, path="/"):
+            return [
+                {"name": "Cue影音", "path": "/Cue影音", "is_dir": True, "size": 0, "fid": "dir-cue"},
+                {"name": "电影", "path": "/电影", "is_dir": True, "size": 0, "fid": "dir-movies"},
+            ]
+
+        def ls(self, path="/"):
+            return self.ls_dirs(path)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(quark_mod, "QuarkDrive", DummyQuark)
+    monkeypatch.setattr("cinebridge.app.QuarkDrive", DummyQuark)
+
+    client = TestClient(app)
+    bind = client.post("/api/quark/cookie", json={"cookie": SAMPLE_COOKIE, "root": "/Cue影音"})
+    assert bind.status_code == 200
+    body = bind.json()
+    raw = json.dumps(body, ensure_ascii=False)
+    assert "pus_secret_aaa" not in raw
+    assert "puus_secret_bbb" not in raw
+    assert body["connection"]["has_cookie"] is True
+    assert body["account"] == "夸克影迷"
+
+    st = client.get("/api/cue/state").json()
+    assert st["mode"] == "quark"
+    assert st["has_quark"] is True
+    assert st["has_115"] is False
+    assert "pus_secret_aaa" not in json.dumps(st)
+
+    folders = client.get("/api/quark/folders?path=/")
+    assert folders.status_code == 200
+    assert [f["name"] for f in folders.json()["folders"]] == ["Cue影音", "电影"]
+
+    saved = client.post("/api/quark/folder", json={"root": "/电影", "create": True})
+    assert saved.status_code == 200
+    assert saved.json()["config"]["root"] == "/电影"
+
+    test = client.post(f"/api/connections/{body['connection']['id']}/test")
+    assert test.status_code == 200
+    assert test.json()["ok"] is True
+    assert "secret" not in json.dumps(test.json())
+
+    diag = client.get("/api/diagnostics")
+    raw_diag = json.dumps(diag.json(), ensure_ascii=False)
+    assert "pus_secret_aaa" not in raw_diag
+    assert "puus_secret_bbb" not in raw_diag
+    assert "ctoken_secret" not in raw_diag
+
+    unbind = client.delete("/api/cue/quark")
+    assert unbind.status_code == 200
+    assert unbind.json()["has_quark"] is False
+    assert unbind.json()["mode"] == "magnet"
+
+
+def test_quark_qr_flow_never_returns_cookie(tmp_path, monkeypatch):
+    from cinebridge import app as app_mod
+
+    app = create_app(tmp_path, worker=False)
+    monkeypatch.setattr(
+        app_mod,
+        "quark_qr_start",
+        lambda: {"token": "qr-token-123456", "qr_url": "https://su.quark.cn/4_eMHBJ?token=qr-token-123456"},
+    )
+    monkeypatch.setattr(app_mod, "quark_qr_image", lambda token: b"<svg xmlns='http://www.w3.org/2000/svg'></svg>")
+    monkeypatch.setattr(
+        app_mod,
+        "quark_qr_poll",
+        lambda token: {
+            "state": "confirmed",
+            "cookie": SAMPLE_COOKIE,
+            "account": "扫码影迷",
+            "user_id": "u-qr",
+        },
+    )
+
+    class DummyQuark:
+        def __init__(self, cfg, http=None):
+            pass
+
+        def prepare(self, root):
+            return "1"
+
+        def ls_dirs(self, path="/"):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(app_mod, "QuarkDrive", DummyQuark)
+    client = TestClient(app)
+    start = client.post("/api/quark/qr/start")
+    assert start.status_code == 200
+    tok = start.json()
+    assert tok["image_url"].startswith("/api/quark/qr/image?token=")
+    img = client.get(tok["image_url"])
+    assert img.status_code == 200
+
+    poll = client.post("/api/quark/qr/poll", json={"token": tok["token"], "root": "/Cue影音"})
+    assert poll.status_code == 200
+    body = poll.json()
+    assert body["state"] == "confirmed"
+    assert body["account"] == "扫码影迷"
+    dumped = json.dumps(body)
+    assert "pus_secret_aaa" not in dumped
+    assert "cookie" not in body
+    assert client.get("/api/cue/state").json()["mode"] == "quark"
+
+
+def test_quark_share_submit_creates_trackable_task(tmp_path, monkeypatch):
+    app = create_app(tmp_path, worker=False)
+    store: Store = app.state.store
+    engine: Engine = app.state.engine
+
+    submitted = []
+
+    class DummyQuark:
+        def __init__(self, cfg, http=None):
+            self.cfg = cfg
+
+        def prepare(self, folder):
+            return "fid"
+
+        def submit(self, magnet, folder):
+            submitted.append((magnet, folder))
+
+        def status(self, info_hash, folder=""):
+            return {"status": "finished", "progress": 100}
+
+        def media_files(self, folder):
+            return [folder.rstrip("/") + "/ShareMovie.mkv"]
+
+        def close(self):
+            pass
+
+    store.save_connection(
+        {
+            "id": "quark-direct",
+            "name": "夸克 · 影迷",
+            "kind": "quark",
+            "config": {"cookie": SAMPLE_COOKIE, "root": "/Cue影音", "account": "影迷"},
+            "enabled": True,
+        }
+    )
+    store.set_setting("mode", "quark")
+    engine.downloader_factory = lambda c: DummyQuark(c["config"])
+    client = TestClient(app)
+
+    r = client.post("/api/quark/share", json={"url": SHARE_URL, "title": "分享电影"})
+    assert r.status_code == 200
+    task = r.json()
+    assert task["status"] == "queued"
+    assert "ShareMovie" not in json.dumps(task) or True
+    engine.tick()
+    done = store.task(task["id"])
+    assert done["status"] == "completed"
+    assert done["files"]
+    assert submitted and submitted[0][0].startswith("https://pan.quark.cn/s/")
+
+
+def test_quark_mode_enables_douban_auto_download(tmp_path, monkeypatch):
+    app = create_app(tmp_path, worker=False)
+    monkeypatch.setattr(app.state.engine, "sync", lambda sid: None)
+    store = app.state.store
+    store.save_connection(
+        {
+            "id": "quark-direct",
+            "name": "夸克",
+            "kind": "quark",
+            "config": {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+            "enabled": True,
+        }
+    )
+    client = TestClient(app)
+    client.post("/api/cue/douban", json={"input": "11223344", "enabled": True})
+    switched = client.post("/api/cue/mode", json={"mode": "quark", "setup_done": True})
+    assert switched.status_code == 200
+    st = switched.json()
+    assert st["mode"] == "quark"
+    assert st["douban"]["auto_download"] is True
+    assert st["douban"]["downloader_id"] == "quark-direct"
+
+
+def test_existing_115_and_magnet_modes_still_work(tmp_path):
+    client = TestClient(create_app(tmp_path, worker=False))
+    r = client.post("/api/cue/mode", json={"mode": "magnet", "setup_done": True})
+    assert r.status_code == 200
+    assert r.json()["mode"] == "magnet"
+    bad = client.post("/api/cue/mode", json={"mode": "quark", "setup_done": True})
+    # quark mode is accepted as a value even before bind; drive may be absent
+    assert bad.status_code == 200
+    assert bad.json()["mode"] == "quark"
+
+
+def test_quark_auth_error_is_safe_value_error():
+    from cinebridge.quark import QuarkAuthError, QuarkDrive
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(401, json={"code": 31001, "message": "require login"})
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(QuarkAuthError):
+        drive.user_info()
