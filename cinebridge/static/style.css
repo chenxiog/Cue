@@ -974,6 +974,21 @@ input[type="search"]::-webkit-search-results-decoration {
   padding: 4px 11px;
 }
 
+.segmented.mode-switch {
+  display: flex;
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.segmented.mode-switch button {
+  flex: 1 1 auto;
+}
+
+.quark-bind-form,
+.quark-share-form {
+  margin-top: 12px;
+}
+
 .icon-close {
   width: 28px;
   height: 28px;
