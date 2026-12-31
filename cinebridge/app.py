@@ -51,7 +51,7 @@ from .core import (
 )
 from .engine import DEFAULT_PUBLIC_GATEWAY, DRIVE_KINDS, Engine
 from .p115 import P115Direct, qr_image, qr_poll, qr_start
-from .quark import QuarkDrive
+from .quark import QuarkDrive, QuarkUpstreamError
 from .quark import qr_image as quark_qr_image
 from .quark import qr_poll as quark_qr_poll
 from .quark import qr_start as quark_qr_start
@@ -850,6 +850,10 @@ def create_app(
     async def validation_error(request, exc):
         return JSONResponse({"detail": str(exc)}, status_code=400)
 
+    @app.exception_handler(QuarkUpstreamError)
+    async def quark_upstream_error(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=getattr(exc, "status_code", 502) or 502)
+
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
         # Framework defaults echo invalid input, potentially including supplied credentials.
@@ -967,6 +971,8 @@ def create_app(
             adapter = engine.source(c)
             adapter.search("__cinebridge_connection_test__")
             return {"ok": True, "message": "资源源可访问"}
+        except QuarkUpstreamError:
+            raise
         except Exception as exc:
             msg = str(exc) if is_safe_user_error(exc) else "连接测试失败，请检查网络与登录状态"
             raise ValueError(msg) from None
@@ -1678,6 +1684,8 @@ def create_app(
         try:
             info = adapter.user_info()
             cookie = getattr(adapter, "cookie", cookie)
+        except QuarkUpstreamError:
+            raise
         except Exception as exc:
             msg = str(exc) if is_safe_user_error(exc) else "夸克 Cookie 无效或已过期，请重新登录后复制"
             raise ValueError(msg) from None

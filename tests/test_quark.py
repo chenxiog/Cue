@@ -430,3 +430,129 @@ def test_quark_auth_error_is_safe_value_error():
     )
     with pytest.raises(QuarkAuthError):
         drive.user_info()
+
+
+def test_quark_qr_svg_includes_xmlns_for_img_rendering(tmp_path):
+    from cinebridge.quark import _QR_SESSIONS, qr_image
+
+    token = "qr-token-xmlns-01"
+    _QR_SESSIONS[token] = {
+        "request_id": "r-xmlns",
+        "created": 1,
+        "qr_url": "https://su.quark.cn/4_eMHBJ?token=qr-token-xmlns-01",
+    }
+    svg = qr_image(token).decode("utf-8")
+    assert 'xmlns="http://www.w3.org/2000/svg"' in svg
+    assert "<svg" in svg
+
+    client = TestClient(create_app(tmp_path, worker=False))
+    img = client.get(f"/api/quark/qr/image?token={token}")
+    assert img.status_code == 200
+    body = img.content.decode("utf-8")
+    assert 'xmlns="http://www.w3.org/2000/svg"' in body
+    assert img.headers["content-type"].startswith("image/svg+xml")
+
+
+def _bind_quark(store):
+    store.save_connection(
+        {
+            "id": "quark-direct",
+            "name": "夸克",
+            "kind": "quark",
+            "config": {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+            "enabled": True,
+        }
+    )
+
+
+def _assert_upstream_error(resp, forbidden_bits):
+    assert resp.status_code != 500
+    assert resp.status_code in (400, 502, 503)
+    detail = str(resp.json().get("detail") or "")
+    assert detail
+    low = detail.lower()
+    for bit in forbidden_bits:
+        assert bit.lower() not in low
+    assert "expecting value" not in low
+    assert "cookie 无效" not in detail
+    assert "登录态可能已失效" not in detail
+
+
+@pytest.mark.parametrize(
+    "exc_factory,status",
+    [
+        (lambda req: (_ for _ in ()).throw(httpx.ConnectError("connection refused", request=req)), None),
+        (lambda req: (_ for _ in ()).throw(httpx.ConnectError("CERTIFICATE_VERIFY_FAILED", request=req)), None),
+        (lambda req: (_ for _ in ()).throw(httpx.TimeoutException("timed out", request=req)), None),
+        (lambda req: httpx.Response(502, text="Bad Gateway"), 502),
+        (lambda req: httpx.Response(200, text="<!DOCTYPE html><html>login</html>"), 200),
+    ],
+)
+def test_quark_upstream_failures_are_not_500_or_false_auth(tmp_path, monkeypatch, exc_factory, status):
+    from cinebridge import quark as quark_mod
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        result = exc_factory(request)
+        if isinstance(result, httpx.Response):
+            return result
+        return result
+
+    transport = httpx.MockTransport(handler)
+    monkeypatch.setattr(quark_mod, "_http_client", lambda cookie="", host_hint="": httpx.Client(transport=transport))
+
+    app = create_app(tmp_path, worker=False)
+    _bind_quark(app.state.store)
+    client = TestClient(app, raise_server_exceptions=False)
+    forbidden = ("connection refused", "CERTIFICATE_VERIFY_FAILED", "timed out", "Bad Gateway", "<!DOCTYPE")
+
+    start = client.post("/api/quark/qr/start")
+    _assert_upstream_error(start, forbidden)
+
+    cookie = client.post("/api/quark/cookie", json={"cookie": SAMPLE_COOKIE, "root": "/Cue影音"})
+    _assert_upstream_error(cookie, forbidden)
+
+    folders = client.get("/api/quark/folders?path=/")
+    _assert_upstream_error(folders, forbidden)
+
+    folder = client.post("/api/quark/folder", json={"root": "/Cue新目录", "create": True})
+    _assert_upstream_error(folder, forbidden)
+
+    tested = client.post("/api/connections/quark-direct/test")
+    _assert_upstream_error(tested, forbidden)
+
+
+def test_quark_qr_poll_exchange_network_error_is_not_500(tmp_path, monkeypatch):
+    from cinebridge import quark as quark_mod
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "getServiceTicketByQrcodeToken" in url:
+            return httpx.Response(
+                200,
+                json={"status": 2000000, "data": {"members": {"service_ticket": "st-1"}}},
+            )
+        raise httpx.TimeoutException("timed out", request=request)
+
+    monkeypatch.setattr(
+        quark_mod,
+        "_http_client",
+        lambda cookie="", host_hint="": httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    quark_mod._QR_SESSIONS["qr-token-abcdef"] = {
+        "request_id": "r1",
+        "created": 1,
+        "qr_url": "https://su.quark.cn/x",
+    }
+    client = TestClient(create_app(tmp_path, worker=False), raise_server_exceptions=False)
+    resp = client.post("/api/quark/qr/poll", json={"token": "qr-token-abcdef", "root": "/Cue影音"})
+    _assert_upstream_error(resp, ("timed out",))
+
+
+def test_fnos_requirements_include_locked_segno():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    lock = (root / "requirements.lock").read_text()
+    fnos = (root / "packaging/fnos/requirements-fnos.txt").read_text()
+    assert "segno==1.6.6" in lock
+    assert "segno==1.6.6" in fnos

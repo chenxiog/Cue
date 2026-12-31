@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import io
 import json
 import posixpath
 import re
@@ -47,6 +48,43 @@ _TASK_IDS: dict[tuple[str, str], str] = {}
 
 class QuarkAuthError(ValueError):
     """Raised when the Quark cookie/session is missing, invalid, or expired."""
+
+
+class QuarkUpstreamError(Exception):
+    """Raised when Quark is unreachable, times out, or returns a non-JSON/5xx response."""
+
+    def __init__(self, message: str, status_code: int = 502):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _upstream_from_exc(exc: BaseException) -> QuarkUpstreamError:
+    if isinstance(exc, httpx.TimeoutException):
+        return QuarkUpstreamError("夸克服务请求超时，请稍后重试", 503)
+    return QuarkUpstreamError("暂时无法连接夸克服务，请检查网络后重试", 502)
+
+
+def _http_call(client: httpx.Client, method: str, url: str, **kwargs) -> httpx.Response:
+    try:
+        return getattr(client, method)(url, **kwargs)
+    except httpx.HTTPError as exc:
+        raise _upstream_from_exc(exc) from None
+
+
+def _load_json_object(response: httpx.Response, action: str) -> dict:
+    if response.status_code in (401, 403):
+        raise QuarkAuthError("夸克登录态已过期，请重新绑定")
+    if response.status_code >= 500:
+        raise QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502)
+    if response.status_code >= 400:
+        raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502)
+    try:
+        obj = response.json()
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502) from None
+    if not isinstance(obj, dict):
+        raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502)
+    return obj
 
 
 def wg_encrypt(plain: str, secure_no: int = WG_SECURE_NO, key: bytes = WG_KEY) -> str:
@@ -196,13 +234,14 @@ def _drive_params(extra: dict | None = None) -> dict:
 def qr_start() -> dict:
     request_id = uuid.uuid4().hex
     with _http_client(host_hint="uop.quark.cn") as http:
-        http.get("https://pan.quark.cn/")
-        r = http.get(
+        _http_call(http, "get", "https://pan.quark.cn/")
+        r = _http_call(
+            http,
+            "get",
             QR_TOKEN_URL,
             params={"client_id": "532", "v": "1.2", "request_id": request_id},
         )
-        r.raise_for_status()
-        obj = r.json()
+        obj = _load_json_object(r, "获取夸克登录二维码")
     token = str((((obj.get("data") or {}).get("members") or {}).get("token") or "")).strip()
     if int(obj.get("status") or 0) != 2000000 or not token:
         raise ValueError("无法获取夸克登录二维码，请稍后重试")
@@ -238,13 +277,16 @@ def qr_poll(token: str) -> dict:
     request_id = sess.get("request_id") or uuid.uuid4().hex
     with _http_client(host_hint="uop.quark.cn") as http:
         try:
-            r = http.get(
+            r = _http_call(
+                http,
+                "get",
                 QR_TICKET_URL,
                 params={"client_id": "532", "v": "1.2", "token": token, "request_id": request_id},
             )
-            r.raise_for_status()
-            obj = r.json()
-        except (httpx.HTTPError, json.JSONDecodeError):
+            obj = _load_json_object(r, "查询夸克扫码状态")
+        except QuarkUpstreamError:
+            raise
+        except (httpx.HTTPError, json.JSONDecodeError, ValueError):
             return {"state": "waiting", "message": "等待手机扫码"}
         status = int(obj.get("status") or 0)
         if status == 50004001:
@@ -273,7 +315,7 @@ def _exchange_ticket(ticket: str) -> tuple[str, str, str]:
         url = ACCOUNT_INFO_URL
         params = {"st": ticket, "lw": "scan"}
         for _ in range(6):
-            r = http.get(url, params=params)
+            r = _http_call(http, "get", url, params=params)
             cookie = _merge_cookie(cookie, r.headers.get_list("set-cookie"))
             if r.cookies:
                 cookie = _merge_cookie(cookie, [f"{k}={v}" for k, v in r.cookies.items()])
@@ -295,7 +337,9 @@ def _exchange_ticket(ticket: str) -> tuple[str, str, str]:
         if cookie:
             http.headers["Cookie"] = cookie
             http.follow_redirects = True
-            cfg = http.get(f"{DRIVE_BASE}/config", params=_drive_params())
+            cfg = _http_call(http, "get", f"{DRIVE_BASE}/config", params=_drive_params())
+            if cfg.status_code >= 500:
+                raise QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502)
             cookie = _merge_cookie(cookie, cfg.headers.get_list("set-cookie"))
             if cfg.cookies:
                 cookie = _merge_cookie(cookie, [f"{k}={v}" for k, v in cfg.cookies.items()])
@@ -312,7 +356,12 @@ def _qr_svg(text: str) -> str:
     except ImportError as exc:
         raise ValueError("二维码组件不可用") from exc
     qr = segno.make(text, error="m")
-    return qr.svg_inline(scale=6, border=2)
+    buf = io.BytesIO()
+    qr.save(buf, kind="svg", scale=6, border=2)
+    svg = buf.getvalue().decode("utf-8")
+    if 'xmlns="http://www.w3.org/2000/svg"' not in svg:
+        svg = svg.replace("<svg ", '<svg xmlns="http://www.w3.org/2000/svg" ', 1)
+    return svg
 
 
 class QuarkDrive:
@@ -350,10 +399,17 @@ class QuarkDrive:
             self.http.headers["Cookie"] = merged
             self.config["cookie"] = merged
 
+    def _request(self, method: str, url: str, **kwargs) -> httpx.Response:
+        return _http_call(self.http, method, url, **kwargs)
+
     def _parse_json(self, response: httpx.Response, action: str) -> dict:
         self._remember_cookies(response)
         if response.status_code in (401, 403):
             raise QuarkAuthError("夸克登录态已过期，请重新绑定")
+        if response.status_code >= 500:
+            raise QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502)
+        if response.status_code >= 400:
+            raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502)
         text = response.text or ""
         encoding = (response.headers.get("x-u-content-encoding") or "").lower()
         try:
@@ -362,9 +418,9 @@ class QuarkDrive:
             else:
                 obj = response.json()
         except Exception:
-            raise QuarkAuthError(f"{action}失败：夸克登录态可能已失效，请重新绑定") from None
+            raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502) from None
         if not isinstance(obj, dict):
-            raise ValueError(f"{action}返回格式异常")
+            raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502)
         code = obj.get("code")
         try:
             code_i = int(code) if code is not None and str(code).lstrip("-").isdigit() else 0
@@ -385,14 +441,15 @@ class QuarkDrive:
                 raise ValueError(f"{action}失败：{obj.get('message') or status}")
 
     def user_info(self) -> dict:
-        r = self.http.get(
+        r = self._request(
+            "get",
             "https://pan.quark.cn/1/clouddrive/member",
             params=_drive_params(),
         )
         obj = self._parse_json(r, "读取夸克账号状态")
         data = obj.get("data") or {}
         if not data:
-            r2 = self.http.get(ACCOUNT_INFO_URL, params={"fr": "pc", "platform": "pc"})
+            r2 = self._request("get", ACCOUNT_INFO_URL, params={"fr": "pc", "platform": "pc"})
             obj = self._parse_json(r2, "读取夸克账号状态")
             data = obj.get("data") or {}
         account = str(
@@ -414,7 +471,8 @@ class QuarkDrive:
         rows: list[dict] = []
         page = 1
         while page <= max_pages:
-            r = self.http.get(
+            r = self._request(
+                "get",
                 f"{DRIVE_BASE}/file/sort",
                 params=_drive_params(
                     {
@@ -471,7 +529,8 @@ class QuarkDrive:
             if not found:
                 if not create:
                     raise ValueError(f"夸克中找不到目录 {cur}")
-                r = self.http.post(
+                r = self._request(
+                    "post",
                     f"{DRIVE_BASE}/file",
                     params=_drive_params(),
                     json={
@@ -593,7 +652,8 @@ class QuarkDrive:
     def _submit_share(self, share_url: str, folder: str) -> None:
         pwd_id, passcode, canonical = parse_quark_share(share_url)
         fid = self._resolve_fid(normalize_cloud_path(folder, default="/"), create=True)
-        r = self.http.post(
+        r = self._request(
+            "post",
             f"{SHARE_BASE}/share/sharepage/token",
             params=_drive_params(),
             json={"pwd_id": pwd_id, "passcode": passcode, "support_visit_limit_private_share": True},
@@ -617,7 +677,8 @@ class QuarkDrive:
             "exclude_fids": [],
             "scene": "link",
         }
-        sr = self.http.post(
+        sr = self._request(
+            "post",
             f"{SHARE_BASE}/share/sharepage/save",
             params=_drive_params(),
             json=body,
@@ -638,7 +699,8 @@ class QuarkDrive:
         files: list[dict] = []
         page = 1
         while page <= 10:
-            r = self.http.get(
+            r = self._request(
+                "get",
                 f"{SHARE_BASE}/share/sharepage/detail",
                 params=_drive_params(
                     {
@@ -672,7 +734,8 @@ class QuarkDrive:
             extra = {}
         params = _drive_params(extra)
         body = wg_encrypt(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-        r = self.http.post(
+        r = self._request(
+            "post",
             url,
             params=params,
             content=body.encode("ascii"),
@@ -686,7 +749,7 @@ class QuarkDrive:
         return obj
 
     def _task_status(self, task_id: str) -> dict | None:
-        r = self.http.get(f"{DRIVE_BASE}/task", params=_drive_params({"task_id": task_id, "retry_index": 0}))
+        r = self._request("get", f"{DRIVE_BASE}/task", params=_drive_params({"task_id": task_id, "retry_index": 0}))
         if r.status_code == 404:
             return None
         obj = self._parse_json(r, "查询夸克任务进度")
@@ -733,7 +796,8 @@ class QuarkDrive:
 
     def _match_listed_task(self, info_hash: str, folder: str) -> dict | None:
         try:
-            r = self.http.get(
+            r = self._request(
+                "get",
                 f"{DRIVE_BASE}/task/current/list",
                 params=_drive_params({"task_type": 5, "status": "0,1,2,3,4"}),
             )
