@@ -548,6 +548,72 @@ def test_quark_qr_poll_exchange_network_error_is_not_500(tmp_path, monkeypatch):
     _assert_upstream_error(resp, ("timed out",))
 
 
+@pytest.mark.parametrize(
+    "bad_account",
+    [
+        httpx.Response(502, text="<!DOCTYPE html><html>Bad Gateway</html>"),
+        httpx.Response(200, text="<!DOCTYPE html><html>login</html>"),
+    ],
+)
+def test_quark_qr_poll_account_info_upstream_keeps_session(tmp_path, monkeypatch, bad_account):
+    from cinebridge import quark as quark_mod
+
+    state = {"fail": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        if "getServiceTicketByQrcodeToken" in url:
+            return httpx.Response(
+                200,
+                json={"status": 2000000, "data": {"members": {"service_ticket": "st-keep"}}},
+            )
+        if "account/info" in url:
+            if state["fail"]:
+                return bad_account
+            return httpx.Response(
+                200,
+                json={"data": {"nickname": "恢复影迷", "uid": "u-keep"}},
+                headers={"set-cookie": "__pus=pus_ok; Path=/"},
+            )
+        if url.rstrip("/").endswith("/config") or "/clouddrive/config" in url:
+            return httpx.Response(
+                200,
+                json={"code": 0, "data": {}},
+                headers={"set-cookie": "__puus=puus_ok; Path=/"},
+            )
+        return httpx.Response(200, json={"code": 0, "data": {}})
+
+    monkeypatch.setattr(
+        quark_mod,
+        "_http_client",
+        lambda cookie="", host_hint="": httpx.Client(
+            transport=httpx.MockTransport(handler),
+            follow_redirects=False,
+        ),
+    )
+    token = "qr-token-keep-01"
+    quark_mod._QR_SESSIONS[token] = {
+        "request_id": "r-keep",
+        "created": 1,
+        "qr_url": "https://su.quark.cn/x",
+    }
+    client = TestClient(create_app(tmp_path, worker=False), raise_server_exceptions=False)
+
+    first = client.post("/api/quark/qr/poll", json={"token": token, "root": "/Cue影音"})
+    _assert_upstream_error(first, ("Bad Gateway", "<!DOCTYPE", "login"))
+    assert token in quark_mod._QR_SESSIONS
+    assert first.json().get("state") != "expired"
+
+    state["fail"] = False
+    second = client.post("/api/quark/qr/poll", json={"token": token, "root": "/Cue影音"})
+    assert second.status_code == 200
+    body = second.json()
+    assert body["state"] == "confirmed"
+    assert body["account"] == "恢复影迷"
+    assert "cookie" not in body
+    assert client.get("/api/cue/state").json()["mode"] == "quark"
+
+
 def test_fnos_requirements_include_locked_segno():
     from pathlib import Path
 
