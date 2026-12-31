@@ -326,10 +326,14 @@ def _exchange_ticket(ticket: str) -> tuple[str, str, str]:
                 url = str(r.url.join(loc))
                 params = None
                 continue
+            if r.status_code < 200 or r.status_code >= 300:
+                raise QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502)
             try:
                 obj = r.json()
-            except json.JSONDecodeError:
-                obj = {}
+            except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+                raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502) from None
+            if not isinstance(obj, dict):
+                raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502)
             data = obj.get("data") or {}
             account = str(data.get("nickname") or data.get("uid") or account)
             uid = str(data.get("uid") or data.get("user_id") or "")
