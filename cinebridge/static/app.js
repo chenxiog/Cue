@@ -1104,6 +1104,20 @@
     return redactCookieLike(msg);
   }
 
+  function readApiErrorDetail(payload, status) {
+    const detail = payload && payload.detail;
+    if (typeof detail === "string" && detail.trim()) return detail.trim();
+    if (Array.isArray(detail) && detail.length) {
+      const first = detail[0];
+      if (typeof first === "string" && first.trim()) return first.trim();
+      if (first && typeof first.msg === "string" && first.msg.trim()) return first.msg.trim();
+    }
+    if (detail && typeof detail === "object" && typeof detail.message === "string" && detail.message.trim()) {
+      return detail.message.trim();
+    }
+    return `请求失败（${status}）`;
+  }
+
   async function api(path, options = {}) {
     const init = {
       method: options.method || "GET",
@@ -1128,7 +1142,7 @@
       if ((res.status === 401 || res.status === 403) && payload && payload.auth_required) {
         window.location.reload();
       }
-      const msg = (payload && payload.detail) || `请求失败（${res.status}）`;
+      const msg = readApiErrorDetail(payload, res.status);
       const err = new Error(msg);
       err.status = res.status;
       err.isHttpError = true;
@@ -3160,6 +3174,12 @@
         state.qr.expired = true;
         state.qr.statusText = sanitizeUserErrorMessage(err, "二维码已失效，请点击刷新");
         refreshQrSlot();
+        return;
+      }
+      if (err?.isHttpError && (err.status === 502 || err.status === 503)) {
+        state.qr.statusText = sanitizeUserErrorMessage(err, "暂时无法连接夸克服务，请稍后重试");
+        refreshQrSlot();
+        scheduleQrPoll(sessionId);
         return;
       }
       state.qr.statusText = "网络波动，继续等待扫码...";
