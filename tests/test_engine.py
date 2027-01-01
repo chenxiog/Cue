@@ -408,3 +408,50 @@ def test_engine_quark_submit_4xx_business_error_is_failed(tmp_path):
         assert state.get("submitted") == 1
     finally:
         client.close()
+
+
+def test_engine_quark_submit_uncertain_keeps_needs_review_with_redacted_reason(tmp_path):
+    magnet = "magnet:?xt=urn:btih:" + "cd" * 20
+    state = {"submit_response": httpx.Response(502, text="Bad Gateway cookie=__pus=pus_secret_aaa")}
+    store, engine, task, client = _quark_engine_with_http(tmp_path, state, magnet)
+    try:
+        engine.tick()
+        row = store.task(task["id"])
+        assert row["status"] == "needs_review"
+        assert "提交超时结果待核对" in row["message"]
+        assert "不会自动重复提交" in row["message"]
+        assert "502" in row["message"] or "不可用" in row["message"] or "submit" in row["message"]
+        assert "pus_secret_aaa" not in row["message"]
+        assert QUARK_COOKIE not in row["message"]
+        engine.tick()
+        assert state.get("submitted") == 1
+    finally:
+        client.close()
+
+
+def test_engine_quark_unfinished_parse_is_failed_not_timeout(tmp_path, monkeypatch):
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    magnet = "magnet:?xt=urn:btih:" + "cd" * 20
+    state = {
+        "parse_response": httpx.Response(
+            200,
+            json={
+                "code": 0,
+                "data": {
+                    "token": "early-token",
+                    "finished": False,
+                    "files": [{"file_no": 0, "file_name": "Dune.mkv"}],
+                },
+            },
+        )
+    }
+    store, engine, task, client = _quark_engine_with_http(tmp_path, state, magnet)
+    try:
+        engine.tick()
+        row = store.task(task["id"])
+        assert row["status"] == "failed"
+        assert "提交超时" not in row["message"]
+        assert row["message"]
+        assert state.get("submitted", 0) == 0
+    finally:
+        client.close()

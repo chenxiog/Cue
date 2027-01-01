@@ -753,7 +753,7 @@ def test_quark_offline_parse_polls_five_times_every_two_seconds(monkeypatch):
     drive.submit(SAMPLE_MAGNET, "/Cue影音")
     assert calls["n"] == 3
     assert sleeps == [OFFLINE_PARSE_INTERVAL, OFFLINE_PARSE_INTERVAL]
-    assert OFFLINE_PARSE_ATTEMPTS == 5
+    assert OFFLINE_PARSE_ATTEMPTS == 15
     assert OFFLINE_PARSE_INTERVAL == 2.0
 
 
@@ -857,3 +857,192 @@ def test_quark_4xx_wg_encrypted_business_error_is_preserved():
     assert "32007" in text or "本月离线配额已用完" in text
     assert "提交超时" not in text
     assert "pus_secret_aaa" not in text
+
+
+def _offline_submit_handler(state: dict, parse_body: dict, submit_response=None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/file/sort"):
+            pdir = request.url.params.get("pdir_fid", "0")
+            if pdir == "0":
+                rows = [{"fid": "dir-cue", "file_name": "Cue影音", "dir": True, "file_type": 0}]
+            else:
+                rows = []
+            return httpx.Response(200, json={"code": 0, "data": {"list": rows, "_total": len(rows)}})
+        if path.endswith("/file") and request.method == "POST":
+            body = json.loads(request.content.decode() or "{}")
+            name = body.get("file_name") or "folder"
+            return httpx.Response(200, json={"code": 0, "data": {"fid": f"fid-{name}", "file_name": name}})
+        if path.endswith("/offline/download/parse"):
+            state.setdefault("parse_queries", []).append(dict(request.url.params))
+            return httpx.Response(200, json=parse_body)
+        if path.endswith("/offline/download/submit"):
+            payload = _wg_decrypt(request.content.decode())
+            state.setdefault("submitted", []).append(payload)
+            state.setdefault("submit_queries", []).append(dict(request.url.params))
+            if submit_response is not None:
+                return submit_response
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "off-task-1"}})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    return handler
+
+
+def test_quark_offline_submit_uses_api_ver_and_integer_file_nos(monkeypatch):
+    from cinebridge.quark import QuarkDrive
+
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    state: dict = {}
+    parse_body = {
+        "code": 0,
+        "data": {
+            "token": "parse-token-m",
+            "finished": True,
+            "title": "Dune",
+            "files": [
+                {"file_no": "0,1", "file_name": "Dune"},
+                {"file_no": "2", "file_name": "Dune.mkv"},
+            ],
+        },
+    }
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(_offline_submit_handler(state, parse_body))),
+    )
+    drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert state["parse_queries"][0].get("api_ver") == "2"
+    assert state["submit_queries"][0].get("api_ver") == "2"
+    assert state["submitted"][0]["selected_files"] == [0, 1, 2]
+    assert all(isinstance(n, int) for n in state["submitted"][0]["selected_files"])
+
+
+def test_quark_offline_submit_accepts_flat_task_id(monkeypatch):
+    from cinebridge.quark import QuarkDrive
+
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    state: dict = {}
+    parse_body = {
+        "token": "parse-token-m",
+        "finished": True,
+        "title": "Dune",
+        "files": [{"file_no": 0, "file_name": "Dune.mkv"}],
+    }
+    submit_response = httpx.Response(
+        200, json={"code": 0, "status": 200, "task_id": "flat-task", "fid": "fid-1", "dir_fid": "dir-cue"}
+    )
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(
+            transport=httpx.MockTransport(_offline_submit_handler(state, parse_body, submit_response))
+        ),
+    )
+    drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert state["submitted"]
+
+
+def test_quark_offline_parse_waits_until_finished_before_submit(monkeypatch):
+    from cinebridge.quark import QuarkDrive, QuarkUpstreamError
+
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/file/sort"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"fid": "dir-cue", "file_name": "Cue影音", "dir": True, "file_type": 0}],
+                        "_total": 1,
+                    },
+                },
+            )
+        if path.endswith("/offline/download/parse"):
+            calls["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "token": "early-token",
+                        "finished": False,
+                        "files": [{"file_no": 0, "file_name": "Dune.mkv"}],
+                    },
+                },
+            )
+        if path.endswith("/offline/download/submit"):
+            raise AssertionError(" unfinished parse must not submit")
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ValueError) as caught:
+        drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert not isinstance(caught.value, QuarkUpstreamError)
+    assert "解析" in str(caught.value)
+    assert calls["n"] >= 5
+
+
+def test_quark_offline_submit_non_numeric_code_is_not_crash(monkeypatch):
+    from cinebridge.quark import QuarkDrive, QuarkUpstreamError
+
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    state: dict = {}
+    parse_body = {
+        "code": 0,
+        "data": {
+            "token": "parse-token-m",
+            "finished": True,
+            "title": "Dune",
+            "files": [{"file_no": 0}],
+        },
+    }
+    submit_response = httpx.Response(200, json={"code": "denied", "message": "offline rejected", "data": {}})
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(
+            transport=httpx.MockTransport(_offline_submit_handler(state, parse_body, submit_response))
+        ),
+    )
+    with pytest.raises(ValueError) as caught:
+        drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert not isinstance(caught.value, QuarkUpstreamError)
+    assert "invalid literal" not in str(caught.value)
+    assert "offline rejected" in str(caught.value) or "denied" in str(caught.value)
+
+
+def test_quark_offline_logs_parse_submit_http_status_without_secrets(monkeypatch, caplog):
+    from cinebridge.quark import QuarkDrive
+
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    state: dict = {}
+    parse_body = {
+        "code": 0,
+        "data": {
+            "token": "parse-token-m",
+            "finished": True,
+            "title": "Dune",
+            "files": [{"file_no": 0}],
+        },
+    }
+    submit_response = httpx.Response(500, text="upstream boom cookie=__pus=pus_secret_aaa")
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(
+            transport=httpx.MockTransport(_offline_submit_handler(state, parse_body, submit_response))
+        ),
+    )
+    with caplog.at_level("WARNING"):
+        with pytest.raises(Exception):
+            drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    text = caplog.text
+    assert "parse" in text
+    assert "submit" in text
+    assert "500" in text
+    assert "pus_secret_aaa" not in text
+    assert SAMPLE_COOKIE not in text
+    assert "parse-token-m" not in text
