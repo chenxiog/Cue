@@ -647,7 +647,7 @@ class Store:
                         for field in ("cookie", "account", "uid"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
-                    else:
+                    elif kind != "pansearch":
                         for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")

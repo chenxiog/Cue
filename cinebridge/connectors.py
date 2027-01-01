@@ -743,11 +743,13 @@ class PanSearchSource:
         url = f"{self.base}/api/other/local_search_check?title=test&is_type=0"
         try:
             response = self.http.get(url, timeout=_PANSEARCH_TIMEOUT)
+            if response.is_redirect:
+                raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
+            response.raise_for_status()
+        except ValueError:
+            raise
         except httpx.HTTPError as exc:
             raise self._request_error(exc, "网盘搜索服务暂不可用，请检查服务地址") from None
-        if response.is_redirect:
-            raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
-        response.raise_for_status()
         obj = self._json(response, "网盘搜索连通性检测响应异常，请检查服务地址")
         if obj.get("code") != 200:
             raise ValueError("网盘搜索服务连通性检测失败")
@@ -859,11 +861,13 @@ class PanSearchSource:
                 json={"url": raw, "title": title},
                 timeout=_PANSEARCH_TIMEOUT,
             )
+            if response.is_redirect:
+                raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
+            response.raise_for_status()
+        except ValueError:
+            raise
         except httpx.HTTPError as exc:
             raise self._request_error(exc, "夸克分享链接解析失败，请稍后重试") from None
-        if response.is_redirect:
-            raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
-        response.raise_for_status()
         obj = self._json(response, "夸克分享链接解析响应异常，请稍后重试")
         if obj.get("code") != 200:
             raise ValueError("夸克分享链接解析失败，请稍后重试")

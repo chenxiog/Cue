@@ -165,6 +165,17 @@ def test_pansearch_connectivity_check():
         bad.test()
 
 
+def test_pansearch_test_and_resolve_map_502_to_chinese_error():
+    src = PanSearchSource(
+        {"url": BASE},
+        httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(502, text="Bad Gateway"))),
+    )
+    with pytest.raises(ValueError, match="网盘搜索服务暂不可用"):
+        src.test()
+    with pytest.raises(ValueError, match="夸克分享链接解析失败"):
+        src.resolve({"ref": ENC_A, "title": "沙丘2"})
+
+
 def test_store_accepts_pansearch_kind_and_defaults(tmp_path):
     store = Store(tmp_path)
     saved = store.save_connection({"name": "网盘搜索", "kind": "pansearch", "config": {}})
@@ -175,6 +186,113 @@ def test_store_accepts_pansearch_kind_and_defaults(tmp_path):
         store.save_connection(
             {"name": "坏地址", "kind": "pansearch", "config": {"url": "file:///tmp/x"}}
         )
+
+
+def test_pansearch_connection_can_be_edited_and_toggled(tmp_path):
+    store = Store(tmp_path)
+    saved = store.save_connection(
+        {
+            "name": "网盘搜索",
+            "kind": "pansearch",
+            "config": {"url": BASE, "only_verified": True},
+            "enabled": True,
+        }
+    )
+    edited = store.save_connection(
+        {
+            "id": saved["id"],
+            "name": "网盘搜索改",
+            "kind": "pansearch",
+            "config": {"url": "https://pan.example", "only_verified": False},
+            "enabled": True,
+        }
+    )
+    private = store.connection(saved["id"], private=True)
+    assert edited["name"] == "网盘搜索改"
+    assert private["config"] == {"url": "https://pan.example", "only_verified": False}
+    assert "token" not in private["config"]
+    assert "username" not in private["config"]
+    assert "password" not in private["config"]
+
+    disabled = store.save_connection(
+        {
+            "id": saved["id"],
+            "name": "网盘搜索改",
+            "kind": "pansearch",
+            "config": {"url": "https://pan.example", "only_verified": False},
+            "enabled": False,
+        }
+    )
+    assert disabled["enabled"] == 0
+    enabled = store.save_connection(
+        {
+            "id": saved["id"],
+            "name": "网盘搜索改",
+            "kind": "pansearch",
+            "config": {"url": "https://pan.example", "only_verified": False},
+            "enabled": True,
+        }
+    )
+    assert enabled["enabled"] == 1
+
+
+def test_pansearch_connection_api_edit_and_toggle(tmp_path):
+    from fastapi.testclient import TestClient
+
+    from cinebridge.app import create_app
+
+    client = TestClient(create_app(tmp_path, worker=False))
+    created = client.post(
+        "/api/connections",
+        json={
+            "name": "网盘搜索",
+            "kind": "pansearch",
+            "config": {"url": BASE, "only_verified": True},
+            "enabled": True,
+        },
+    )
+    assert created.status_code == 200
+    cid = created.json()["id"]
+
+    edited = client.post(
+        "/api/connections",
+        json={
+            "id": cid,
+            "name": "网盘搜索改",
+            "kind": "pansearch",
+            "config": {"url": "https://pan.example", "only_verified": False},
+            "enabled": True,
+        },
+    )
+    assert edited.status_code == 200
+    assert edited.json()["config"]["url"] == "https://pan.example"
+    assert edited.json()["config"]["only_verified"] is False
+
+    disabled = client.post(
+        "/api/connections",
+        json={
+            "id": cid,
+            "name": "网盘搜索改",
+            "kind": "pansearch",
+            "config": {"url": "https://pan.example", "only_verified": False},
+            "enabled": False,
+        },
+    )
+    assert disabled.status_code == 200
+    assert disabled.json()["enabled"] == 0
+
+    enabled = client.post(
+        "/api/connections",
+        json={
+            "id": cid,
+            "name": "网盘搜索改",
+            "kind": "pansearch",
+            "config": {"url": "https://pan.example", "only_verified": False},
+            "enabled": True,
+        },
+    )
+    assert enabled.status_code == 200
+    assert enabled.json()["enabled"] == 1
 
 
 def _bind_drives(store, quark=True, p115=False):
