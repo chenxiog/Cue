@@ -11,6 +11,7 @@ import base64
 import hashlib
 import io
 import json
+import logging
 import posixpath
 import re
 import time
@@ -40,8 +41,9 @@ PC_CLIENT_UA = (
     "Safari/537.36 Channel/pckk_other_ch"
 )
 DRIVE_ORIGIN = "https://pan.quark.cn"
-OFFLINE_PARSE_ATTEMPTS = 5
+OFFLINE_PARSE_ATTEMPTS = 15
 OFFLINE_PARSE_INTERVAL = 2.0
+_LOG = logging.getLogger("cinebridge.quark")
 _COOKIE_LEAK_RE = re.compile(
     r"(?:cookie\s*[:=]\s*\S+|(?:__pus|__puus|__uid|__kps|ctoken)\s*=\s*[^;\s]+)",
     re.I,
@@ -74,19 +76,31 @@ class QuarkAuthError(ValueError):
 class QuarkUpstreamError(Exception):
     """Raised when Quark is unreachable, times out, or returns a non-JSON/5xx response."""
 
-    def __init__(self, message: str, status_code: int = 502, result_uncertain: bool = False):
+    def __init__(
+        self,
+        message: str,
+        status_code: int = 502,
+        result_uncertain: bool = False,
+        http_status: int | None = None,
+        stage: str = "",
+    ):
         super().__init__(message)
         self.status_code = status_code
         self.result_uncertain = bool(result_uncertain)
+        self.http_status = http_status
+        self.stage = stage or ""
 
 
 def mark_quark_submit_uncertain(exc: QuarkUpstreamError) -> QuarkUpstreamError:
     """Mark a write-stage upstream error as possibly already accepted by Quark."""
-    return QuarkUpstreamError(
+    marked = QuarkUpstreamError(
         str(exc),
         int(getattr(exc, "status_code", 502) or 502),
         result_uncertain=True,
+        http_status=getattr(exc, "http_status", None),
+        stage=getattr(exc, "stage", "") or "submit",
     )
+    return marked
 
 
 def _upstream_from_exc(exc: BaseException) -> QuarkUpstreamError:
@@ -264,6 +278,58 @@ def _safe_quark_text(value: object) -> str:
     if not text:
         return ""
     return _COOKIE_LEAK_RE.sub("[已隐藏]", text)
+
+
+def _offline_stage(path: str) -> str:
+    if "parse" in (path or ""):
+        return "parse"
+    if "submit" in (path or ""):
+        return "submit"
+    return "offline"
+
+
+def _log_offline(stage: str, http_status: int | None, summary: str) -> None:
+    safe = _safe_quark_text(summary)[:300]
+    _LOG.warning("quark offline %s http=%s %s", stage or "offline", http_status if http_status is not None else "-", safe)
+
+
+def _parse_finished(data: dict) -> bool:
+    if "finished" not in data:
+        return bool(data.get("token") and data.get("files"))
+    value = data.get("finished")
+    if value in (True, 1, "1"):
+        return True
+    return str(value).strip().lower() == "true"
+
+
+def _iter_parse_files(files: object) -> list[dict]:
+    if isinstance(files, list):
+        return [item for item in files if isinstance(item, dict)]
+    return []
+
+
+def _selected_file_nos(files: object) -> list[int]:
+    selected: list[int] = []
+    seen: set[int] = set()
+    for item in _iter_parse_files(files):
+        raw = item.get("file_no")
+        if raw is None or raw == "":
+            continue
+        for part in str(raw).split(","):
+            token = part.strip()
+            if not token or not token.lstrip("-").isdigit():
+                continue
+            number = int(token)
+            if number < 0 or number in seen:
+                continue
+            seen.add(number)
+            selected.append(number)
+    return selected
+
+
+def _submit_task_id(obj: dict) -> str:
+    data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+    return str(data.get("task_id") or obj.get("task_id") or "").strip()
 
 
 def _decode_quark_payload(response: httpx.Response) -> dict:
@@ -518,14 +584,26 @@ class QuarkDrive:
         if response.status_code in (401, 403):
             raise QuarkAuthError("夸克登录态已过期，请重新绑定")
         if response.status_code >= 500:
-            raise QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502)
+            raise QuarkUpstreamError(
+                f"夸克服务暂时不可用，请稍后重试（HTTP {response.status_code}）",
+                502,
+                http_status=response.status_code,
+            )
         client_error = 400 <= response.status_code < 500
         try:
             obj = _decode_quark_payload(response)
         except Exception:
             if client_error:
-                raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502) from None
-            raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502) from None
+                raise QuarkUpstreamError(
+                    f"{action}失败，夸克服务返回异常，请稍后重试（HTTP {response.status_code}）",
+                    502,
+                    http_status=response.status_code,
+                ) from None
+            raise QuarkUpstreamError(
+                f"夸克服务返回异常，请稍后重试（HTTP {response.status_code}）",
+                502,
+                http_status=response.status_code,
+            ) from None
         code = obj.get("code")
         code_i = _quark_code_int(code)
         msg = _safe_quark_text(obj.get("message") or obj.get("msg") or "")
@@ -534,17 +612,27 @@ class QuarkDrive:
         if client_error:
             if code not in (None, "") or msg:
                 raise ValueError(map_quark_business_error(code, msg, action))
-            raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502)
+            raise QuarkUpstreamError(
+                f"{action}失败，夸克服务返回异常，请稍后重试（HTTP {response.status_code}）",
+                502,
+                http_status=response.status_code,
+            )
         return obj
 
     def _ok(self, obj: dict, action: str):
         code = obj.get("code")
         status = obj.get("status")
-        if code not in (0, "0", None) and int(code or 0) != 0:
-            raise ValueError(f"{action}失败：{obj.get('message') or obj.get('msg') or code}")
-        if status not in (None, 200, "200", 0, "0") and int(status or 0) not in (0, 200):
-            if int(obj.get("code") or 0) != 0:
-                raise ValueError(f"{action}失败：{obj.get('message') or status}")
+        msg = obj.get("message") or obj.get("msg") or ""
+        if code not in (0, "0", None, ""):
+            if str(code).lstrip("-").isdigit():
+                if int(code) != 0:
+                    raise ValueError(map_quark_business_error(code, msg, action))
+            else:
+                raise ValueError(map_quark_business_error(code, msg or code, action))
+        if status not in (None, "", 200, "200", 0, "0"):
+            status_text = str(status).lstrip("-")
+            if status_text.isdigit() and int(status) not in (0, 200) and _quark_code_int(code) != 0:
+                raise ValueError(map_quark_business_error(code, msg or status, action))
 
     def user_info(self) -> dict:
         r = self._request(
@@ -698,15 +786,9 @@ class QuarkDrive:
         canonical, info_hash = normalize_magnet(raw)
         fid = self._resolve_fid(normalize_cloud_path(folder, default="/"), create=True)
         parsed = self._offline_parse(canonical, fid)
-        files = parsed.get("files") or []
-        selected = []
-        for item in files:
-            no = item.get("file_no")
-            if no is None:
-                continue
-            selected.append(no)
+        selected = _selected_file_nos(parsed.get("files"))
         if not selected:
-            selected = [0]
+            raise ValueError("夸克解析结果没有可提交的文件，请更换资源后重试")
         payload = {
             "token": parsed.get("token"),
             "entry": "download",
@@ -717,13 +799,12 @@ class QuarkDrive:
             "title": parsed.get("title") or "",
         }
         try:
-            obj = self._wg_post("/offline/download/submit", payload, "提交夸克离线任务")
+            obj = self._wg_post("/offline/download/submit?api_ver=2", payload, "提交夸克离线任务")
         except QuarkUpstreamError as exc:
             raise mark_quark_submit_uncertain(exc) from None
-        data = obj.get("data") or {}
-        task_id = str(data.get("task_id") or "")
+        task_id = _submit_task_id(obj)
         if not task_id:
-            code = int(obj.get("code") or 0)
+            code = _quark_code_int(obj.get("code"))
             if code == 32007 and self.media_files(folder):
                 return
             raise ValueError(f"夸克离线添加失败：{obj.get('message') or '请检查离线配额或会员状态'}")
@@ -751,12 +832,12 @@ class QuarkDrive:
             obj = self._wg_post("/offline/download/parse?api_ver=2", payload, "解析夸克离线资源")
             data = _offline_parse_data(obj)
             last = data
-            if data.get("token") and data.get("finished", True):
+            if data.get("token") and _parse_finished(data) and _iter_parse_files(data.get("files")):
                 return data
             if attempt + 1 < OFFLINE_PARSE_ATTEMPTS:
                 time.sleep(OFFLINE_PARSE_INTERVAL)
-        if last.get("token"):
-            return last
+        if last.get("token") and not _parse_finished(last):
+            raise ValueError("夸克磁力解析尚未完成，请稍后重试或改用分享链接")
         raise ValueError("夸克未能解析该磁力，请稍后重试或改用分享链接")
 
     def _submit_share(self, share_url: str, folder: str) -> None:
@@ -847,18 +928,40 @@ class QuarkDrive:
             extra = {}
         params = _drive_params(extra)
         body = wg_encrypt(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
-        r = self._request(
-            "post",
-            url,
-            params=params,
-            content=body.encode("ascii"),
-            headers={
-                "Content-Type": "application/json",
-                "X-U-Content-Encoding": "wg",
-            },
-        )
-        obj = self._parse_json(r, action)
-        self._ok(obj, action)
+        stage = _offline_stage(path)
+        try:
+            r = self._request(
+                "post",
+                url,
+                params=params,
+                content=body.encode("ascii"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-U-Content-Encoding": "wg",
+                },
+            )
+        except QuarkUpstreamError as exc:
+            if not exc.stage:
+                exc.stage = stage
+            _log_offline(stage, exc.http_status, str(exc))
+            raise
+        try:
+            obj = self._parse_json(r, action)
+            self._ok(obj, action)
+        except QuarkAuthError as exc:
+            _log_offline(stage, r.status_code, str(exc))
+            raise
+        except QuarkUpstreamError as exc:
+            if exc.http_status is None:
+                exc.http_status = r.status_code
+            if not exc.stage:
+                exc.stage = stage
+            _log_offline(stage, r.status_code, str(exc))
+            raise
+        except ValueError as exc:
+            _log_offline(stage, r.status_code, str(exc))
+            raise
+        _log_offline(stage, r.status_code, "ok")
         return obj
 
     def _task_status(self, task_id: str) -> dict | None:

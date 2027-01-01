@@ -21,7 +21,7 @@ from .connectors import (
 )
 from .core import is_safe_user_error, normalize_magnet
 from .p115 import P115AuthError, P115Direct
-from .quark import QuarkAuthError, QuarkDrive, QuarkUpstreamError
+from .quark import QuarkAuthError, QuarkDrive, QuarkUpstreamError, _safe_quark_text
 
 DRIVE_KINDS = ("p115", "cd2", "quark")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
@@ -41,6 +41,27 @@ def _submit_result_uncertain(exc: BaseException) -> bool:
     if isinstance(exc, QuarkUpstreamError):
         return bool(getattr(exc, "result_uncertain", False))
     return True
+
+
+def _submit_review_message(exc: BaseException) -> str:
+    base = "提交超时结果待核对，将自动核查远端；不会自动重复提交"
+    parts = []
+    stage = str(getattr(exc, "stage", "") or "").strip()
+    http_status = getattr(exc, "http_status", None)
+    if stage:
+        parts.append(stage)
+    if http_status:
+        parts.append(f"HTTP {http_status}")
+    if isinstance(exc, QuarkUpstreamError):
+        detail = _safe_quark_text(str(exc).strip())
+    else:
+        detail = "提交过程出现异常"
+    if detail:
+        parts.append(detail)
+    reason = " ".join(parts).strip()
+    if not reason:
+        return base
+    return f"{base}。原因：{reason[:240]}"
 
 
 def _default_downloader(connection):
@@ -325,7 +346,7 @@ class Engine:
                             self.store.update_task(
                                 task["id"],
                                 status="needs_review",
-                                message="提交超时结果待核对，将自动核查远端；不会自动重复提交",
+                                message=_submit_review_message(exc),
                             )
             finally:
                 if remote and hasattr(remote, "close"):
