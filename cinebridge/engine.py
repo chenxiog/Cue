@@ -38,13 +38,8 @@ def _submit_fail_fallback(kind: str) -> str:
 
 def _submit_result_uncertain(exc: BaseException) -> bool:
     """True when the remote may already have accepted the task."""
-    if isinstance(exc, TimeoutError):
-        return True
     if isinstance(exc, QuarkUpstreamError):
-        if int(getattr(exc, "status_code", 0) or 0) == 503:
-            return True
-        msg = str(exc)
-        return ("超时" in msg) or ("无法连接" in msg)
+        return bool(getattr(exc, "result_uncertain", False))
     return True
 
 

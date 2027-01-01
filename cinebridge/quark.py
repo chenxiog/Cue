@@ -74,9 +74,19 @@ class QuarkAuthError(ValueError):
 class QuarkUpstreamError(Exception):
     """Raised when Quark is unreachable, times out, or returns a non-JSON/5xx response."""
 
-    def __init__(self, message: str, status_code: int = 502):
+    def __init__(self, message: str, status_code: int = 502, result_uncertain: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.result_uncertain = bool(result_uncertain)
+
+
+def mark_quark_submit_uncertain(exc: QuarkUpstreamError) -> QuarkUpstreamError:
+    """Mark a write-stage upstream error as possibly already accepted by Quark."""
+    return QuarkUpstreamError(
+        str(exc),
+        int(getattr(exc, "status_code", 502) or 502),
+        result_uncertain=True,
+    )
 
 
 def _upstream_from_exc(exc: BaseException) -> QuarkUpstreamError:
@@ -706,7 +716,10 @@ class QuarkDrive:
             "selected_files": selected,
             "title": parsed.get("title") or "",
         }
-        obj = self._wg_post("/offline/download/submit", payload, "提交夸克离线任务")
+        try:
+            obj = self._wg_post("/offline/download/submit", payload, "提交夸克离线任务")
+        except QuarkUpstreamError as exc:
+            raise mark_quark_submit_uncertain(exc) from None
         data = obj.get("data") or {}
         task_id = str(data.get("task_id") or "")
         if not task_id:
@@ -774,14 +787,17 @@ class QuarkDrive:
             "exclude_fids": [],
             "scene": "link",
         }
-        sr = self._request(
-            "post",
-            f"{SHARE_BASE}/share/sharepage/save",
-            params=_drive_params(),
-            json=body,
-        )
-        sobj = self._parse_json(sr, "转存夸克分享")
-        self._ok(sobj, "转存夸克分享")
+        try:
+            sr = self._request(
+                "post",
+                f"{SHARE_BASE}/share/sharepage/save",
+                params=_drive_params(),
+                json=body,
+            )
+            sobj = self._parse_json(sr, "转存夸克分享")
+            self._ok(sobj, "转存夸克分享")
+        except QuarkUpstreamError as exc:
+            raise mark_quark_submit_uncertain(exc) from None
         task_id = str((sobj.get("data") or {}).get("task_id") or "")
         info_hash = share_info_hash(pwd_id)
         if task_id:
