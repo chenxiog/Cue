@@ -34,6 +34,27 @@ BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+PC_CLIENT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
+    "quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 "
+    "Safari/537.36 Channel/pckk_other_ch"
+)
+DRIVE_ORIGIN = "https://pan.quark.cn"
+OFFLINE_PARSE_ATTEMPTS = 5
+OFFLINE_PARSE_INTERVAL = 2.0
+_COOKIE_LEAK_RE = re.compile(
+    r"(?:cookie\s*[:=]\s*\S+|(?:__pus|__puus|__uid|__kps|ctoken)\s*=\s*[^;\s]+)",
+    re.I,
+)
+_BUSINESS_CODE_HINTS = {
+    32003: "夸克网盘空间不足，请清理空间后重试",
+    32004: "夸克网盘空间不足，请清理空间后重试",
+    32005: "夸克离线文件过大，请更换资源后重试",
+    32007: "夸克离线任务已存在或本月离线配额不足",
+    41007: "夸克分享链接无效或已失效",
+    41008: "夸克分享链接无效或已失效",
+    41012: "夸克分享链接无效或已失效",
+}
 MEDIA_EXTS = {
     ".mkv", ".mp4", ".avi", ".mov", ".m4v", ".ts", ".m2ts", ".iso", ".wmv", ".flv", ".webm", ".rmvb"
 }
@@ -53,9 +74,19 @@ class QuarkAuthError(ValueError):
 class QuarkUpstreamError(Exception):
     """Raised when Quark is unreachable, times out, or returns a non-JSON/5xx response."""
 
-    def __init__(self, message: str, status_code: int = 502):
+    def __init__(self, message: str, status_code: int = 502, result_uncertain: bool = False):
         super().__init__(message)
         self.status_code = status_code
+        self.result_uncertain = bool(result_uncertain)
+
+
+def mark_quark_submit_uncertain(exc: QuarkUpstreamError) -> QuarkUpstreamError:
+    """Mark a write-stage upstream error as possibly already accepted by Quark."""
+    return QuarkUpstreamError(
+        str(exc),
+        int(getattr(exc, "status_code", 502) or 502),
+        result_uncertain=True,
+    )
 
 
 def _upstream_from_exc(exc: BaseException) -> QuarkUpstreamError:
@@ -196,11 +227,12 @@ def _merge_cookie(cookie: str, set_cookie_headers: list[str]) -> str:
 
 
 def _http_client(cookie: str = "", host_hint: str = "drive.quark.cn") -> httpx.Client:
+    drive_api = (host_hint or "").endswith("drive.quark.cn")
     headers = {
-        "User-Agent": BROWSER_UA,
+        "User-Agent": PC_CLIENT_UA if drive_api else BROWSER_UA,
         "Accept": "application/json, text/plain, */*",
         "Accept-Language": "zh-CN,zh;q=0.9",
-        "Origin": "https://pan.quark.cn",
+        "Origin": DRIVE_ORIGIN,
         "Referer": "https://pan.quark.cn/",
     }
     if cookie:
@@ -210,12 +242,87 @@ def _http_client(cookie: str = "", host_hint: str = "drive.quark.cn") -> httpx.C
         proxy_url = _discover_system_http_proxy(allow_port_probe=True)
     return httpx.Client(
         verify=_TLS_CTX,
-        timeout=httpx.Timeout(15.0, connect=6.0),
+        timeout=httpx.Timeout(30.0 if drive_api else 15.0, connect=6.0),
         follow_redirects=True,
         trust_env=False,
         proxy=proxy_url or None,
         headers=headers,
     )
+
+
+def _header_has_wg(response: httpx.Response) -> bool:
+    for key in ("x-u-content-encoding", "content-encoding"):
+        raw = (response.headers.get(key) or "").lower()
+        parts = [part.strip() for part in raw.split(",") if part.strip()]
+        if "wg" in parts or raw == "wg":
+            return True
+    return False
+
+
+def _safe_quark_text(value: object) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return _COOKIE_LEAK_RE.sub("[已隐藏]", text)
+
+
+def _decode_quark_payload(response: httpx.Response) -> dict:
+    text = response.text or ""
+    stripped = text.lstrip()
+    if _header_has_wg(response) or (stripped and not stripped.startswith("{") and not stripped.startswith("[")):
+        obj = json.loads(wg_decrypt(text.strip().strip('"')))
+    else:
+        obj = response.json()
+    if not isinstance(obj, dict):
+        raise ValueError("夸克服务返回异常")
+    return obj
+
+
+def _quark_code_int(code: object) -> int:
+    try:
+        return int(code) if code is not None and str(code).lstrip("-").isdigit() else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def map_quark_business_error(code: object, message: object, action: str) -> str:
+    msg = _safe_quark_text(message)
+    code_i = _quark_code_int(code)
+    low = msg.lower()
+    hint = _BUSINESS_CODE_HINTS.get(code_i, "")
+    if not hint:
+        if any(token in msg for token in ("配额", "次数用完", "次数不足")) or "quota" in low:
+            hint = "夸克离线配额不足，请检查会员状态或等待额度重置"
+        elif any(token in msg for token in ("空间不足", "容量不足", "空间已满")) or "capacity" in low:
+            hint = "夸克网盘空间不足，请清理空间后重试"
+        elif any(token in msg for token in ("文件过大", "超过大小")) or "too large" in low:
+            hint = "夸克离线文件过大，请更换资源后重试"
+        elif any(token in msg for token in ("已存在", "重复任务")) or "already exist" in low:
+            hint = "夸克离线任务已存在"
+        elif any(token in msg for token in ("链接无效", "无法解析", "解析失败")) or "invalid" in low:
+            hint = "夸克无法解析该链接，请检查磁力或分享地址"
+        elif "会员" in msg or "vip" in low:
+            hint = "夸克会员限制导致无法完成该操作"
+    if hint and msg and msg not in hint:
+        return f"{hint}：{msg}"
+    if hint:
+        return hint
+    if msg:
+        return f"{action}失败：{msg}"
+    if code not in (None, ""):
+        return f"{action}失败（错误码 {code}）"
+    return f"{action}失败，请稍后重试"
+
+
+def _offline_parse_data(obj: dict) -> dict:
+    nested = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+    merged: dict = {}
+    if nested:
+        merged.update(nested)
+    for key in ("token", "finished", "title", "files", "task_id"):
+        if merged.get(key) in (None, "", []) and key in obj:
+            merged[key] = obj.get(key)
+    return merged
 
 
 def _drive_params(extra: dict | None = None) -> dict:
@@ -412,27 +519,22 @@ class QuarkDrive:
             raise QuarkAuthError("夸克登录态已过期，请重新绑定")
         if response.status_code >= 500:
             raise QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502)
-        if response.status_code >= 400:
-            raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502)
-        text = response.text or ""
-        encoding = (response.headers.get("x-u-content-encoding") or "").lower()
+        client_error = 400 <= response.status_code < 500
         try:
-            if encoding == "wg" or (text and not text.lstrip().startswith("{") and not text.lstrip().startswith("[")):
-                obj = json.loads(wg_decrypt(text.strip().strip('"')))
-            else:
-                obj = response.json()
+            obj = _decode_quark_payload(response)
         except Exception:
+            if client_error:
+                raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502) from None
             raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502) from None
-        if not isinstance(obj, dict):
-            raise QuarkUpstreamError("夸克服务返回异常，请稍后重试", 502)
         code = obj.get("code")
-        try:
-            code_i = int(code) if code is not None and str(code).lstrip("-").isdigit() else 0
-        except (TypeError, ValueError):
-            code_i = 0
-        msg = str(obj.get("message") or obj.get("msg") or "")
+        code_i = _quark_code_int(code)
+        msg = _safe_quark_text(obj.get("message") or obj.get("msg") or "")
         if code_i in _AUTH_CODES or "require login" in msg.lower() or "登录" in msg:
             raise QuarkAuthError("夸克登录态已过期，请重新绑定")
+        if client_error:
+            if code not in (None, "") or msg:
+                raise ValueError(map_quark_business_error(code, msg, action))
+            raise QuarkUpstreamError(f"{action}失败，夸克服务返回异常，请稍后重试", 502)
         return obj
 
     def _ok(self, obj: dict, action: str):
@@ -614,7 +716,10 @@ class QuarkDrive:
             "selected_files": selected,
             "title": parsed.get("title") or "",
         }
-        obj = self._wg_post("/offline/download/submit", payload, "提交夸克离线任务")
+        try:
+            obj = self._wg_post("/offline/download/submit", payload, "提交夸克离线任务")
+        except QuarkUpstreamError as exc:
+            raise mark_quark_submit_uncertain(exc) from None
         data = obj.get("data") or {}
         task_id = str(data.get("task_id") or "")
         if not task_id:
@@ -625,10 +730,11 @@ class QuarkDrive:
         _TASK_IDS[(self._fp, info_hash)] = task_id
         _TASK_IDS[(self._fp, folder)] = task_id
 
-    def _offline_parse(self, url: str, fid: str) -> dict:
+    def _offline_parse(self, url: str, fid: str = "") -> dict:
         payload = {
             "url": url,
-            "fid": fid,
+            "fid": "",
+            "save_path": "",
             "title": "",
             "parse_mode": 0,
             "cookie": "",
@@ -639,16 +745,16 @@ class QuarkDrive:
             "conflict_mode": 4,
             "auto_download": False,
             "support_v2_play": True,
-            "resource_hint": "",
         }
-        last = {}
-        for _ in range(4):
+        last: dict = {}
+        for attempt in range(OFFLINE_PARSE_ATTEMPTS):
             obj = self._wg_post("/offline/download/parse?api_ver=2", payload, "解析夸克离线资源")
-            data = obj.get("data") or {}
+            data = _offline_parse_data(obj)
             last = data
             if data.get("token") and data.get("finished", True):
                 return data
-            time.sleep(0.4)
+            if attempt + 1 < OFFLINE_PARSE_ATTEMPTS:
+                time.sleep(OFFLINE_PARSE_INTERVAL)
         if last.get("token"):
             return last
         raise ValueError("夸克未能解析该磁力，请稍后重试或改用分享链接")
@@ -681,14 +787,17 @@ class QuarkDrive:
             "exclude_fids": [],
             "scene": "link",
         }
-        sr = self._request(
-            "post",
-            f"{SHARE_BASE}/share/sharepage/save",
-            params=_drive_params(),
-            json=body,
-        )
-        sobj = self._parse_json(sr, "转存夸克分享")
-        self._ok(sobj, "转存夸克分享")
+        try:
+            sr = self._request(
+                "post",
+                f"{SHARE_BASE}/share/sharepage/save",
+                params=_drive_params(),
+                json=body,
+            )
+            sobj = self._parse_json(sr, "转存夸克分享")
+            self._ok(sobj, "转存夸克分享")
+        except QuarkUpstreamError as exc:
+            raise mark_quark_submit_uncertain(exc) from None
         task_id = str((sobj.get("data") or {}).get("task_id") or "")
         info_hash = share_info_hash(pwd_id)
         if task_id:
