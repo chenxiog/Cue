@@ -310,6 +310,7 @@
     magnetCache: new Map(),
     magnetInflight: new Map(),
     taskByRid: new Map(),
+    editingSourceId: "",
     cachedDiagText: "",
     drawerMode: "",
     drawerClosingTimer: null,
@@ -356,6 +357,48 @@
 
   function driveNameToMode(kind) {
     return kind === "quark" ? "quark" : "115";
+  }
+
+  const PANSEARCH_DEFAULT_URL = "https://pan.shurongshequ.com";
+  const PANSEARCH_DEFAULT_NAME = "树蓉盘搜";
+
+  function isQuarkShareItem(item) {
+    return String(item?.format || "") === "quark_share";
+  }
+
+  function sourceKindLabel(kind) {
+    const k = String(kind || "").toLowerCase();
+    if (k === "pansearch") return "网盘搜索器（夸克）";
+    if (k === "gateway") return "云端搜索网关";
+    if (k === "alist") return "AList / OpenList";
+    if (k === "json") return "JSON 订阅清单";
+    if (k === "cd2") return "CloudDrive2";
+    return String(kind || "").toUpperCase();
+  }
+
+  function pansearchOnlyVerified(config) {
+    const v = config ? config.only_verified : undefined;
+    if (v === false || v === 0 || v === "false" || v === "0") return false;
+    return true;
+  }
+
+  function formatShareDatetime(value) {
+    const raw = String(value || "").trim();
+    if (!raw) return "";
+    const d = new Date(raw);
+    if (!Number.isNaN(d.getTime()) && /\d{4}/.test(raw)) {
+      const y = d.getFullYear();
+      const m = String(d.getMonth() + 1).padStart(2, "0");
+      const day = String(d.getDate()).padStart(2, "0");
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return `${y}-${m}-${day} ${hh}:${mm}`;
+    }
+    return raw;
+  }
+
+  function findConnectionById(cid) {
+    return (state.data?.connections || []).find((c) => c.id === cid) || null;
   }
 
   function defaultDriveSetupMode(data) {
@@ -2639,11 +2682,15 @@
     const seenKeys = new Set();
     const deduped = [];
     for (const it of itemsAll) {
-      if (it?.magnet && !it.info_hash) {
+      if (!isQuarkShareItem(it) && it?.magnet && !it.info_hash) {
         const h = extractMagnetHash(it.magnet);
         if (h) it.info_hash = h;
       }
-      const k = (it.info_hash || it.ref || it.path || `${it.name || it.title}|${it.size || ""}` || it.id || "")
+      const k = (
+        isQuarkShareItem(it)
+          ? it.ref || it.url || it.id || `${it.name || it.title}|${it.datetime || ""}`
+          : it.info_hash || it.ref || it.path || `${it.name || it.title}|${it.size || ""}` || it.id || ""
+      )
         .trim()
         .toLowerCase();
       if (!k || seenKeys.has(k)) continue;
@@ -2653,6 +2700,7 @@
     const sorted = sortSearchItems(deduped, state.query);
     const filtered = sorted.filter((it) => {
       const r = effectiveResolution(it);
+      if (isQuarkShareItem(it) && !r) return true;
       if (state.filterRes === "2160") return r >= 2160;
       if (state.filterRes === "1080") return r >= 1080 && r < 2160;
       return true;
@@ -2693,11 +2741,18 @@
 
     const rows = filtered
       .map((it) => {
+        const shareItem = isQuarkShareItem(it);
         const resLabel = formatRes(effectiveResolution(it));
         const sz = formatBytes(it.size) || extractSizeFromName(it.name);
         const featTags = extractFeatureTags(it.name);
 
         const badges = [];
+        if (shareItem) {
+          badges.push(`<span class="badge quark">夸克分享</span>`);
+          if (it.verified === true) badges.push(`<span class="badge ok">已验证</span>`);
+          const updatedAt = formatShareDatetime(it.datetime);
+          if (updatedAt) badges.push(`<span class="num">${esc(updatedAt)}</span>`);
+        }
         if (resLabel === "4K") {
           badges.push(`<span class="badge gold">4K UHD</span>`);
         } else if (resLabel) {
@@ -2709,9 +2764,10 @@
         if (sz) badges.push(`<span class="num">${esc(sz)}</span>`);
         if (it.year) badges.push(`<span class="num">${esc(it.year)}</span>`);
 
-        const knownMag =
-          getCachedMagnetSync(it.id) || (it.magnet && String(it.magnet).startsWith("magnet:?") ? it.magnet : "");
-        const hash = it.info_hash || (knownMag ? extractMagnetHash(knownMag) : "");
+        const knownMag = shareItem
+          ? ""
+          : getCachedMagnetSync(it.id) || (it.magnet && String(it.magnet).startsWith("magnet:?") ? it.magnet : "");
+        const hash = shareItem ? "" : it.info_hash || (knownMag ? extractMagnetHash(knownMag) : "");
         if (hash && !it.info_hash) it.info_hash = hash;
 
         const mappedTaskId = state.taskByRid.get(it.id);
@@ -2726,7 +2782,21 @@
         const copyBtnLabel = isWaitingCopy ? (knownMag ? "点此复制" : "获取中…") : "复制磁力";
         const copyBtnDisabled = isWaitingCopy && !knownMag ? " disabled" : "";
 
-        if (driveMode) {
+        if (shareItem) {
+          if (matchedTask && matchedTask.status === "completed") {
+            primaryBtn = `<span class="badge ok">已转存夸克</span>`;
+          } else if (
+            matchedTask &&
+            ["queued", "submitting", "submitted", "downloading", "downloaded"].includes(matchedTask.status)
+          ) {
+            const pct = matchedTask.status === "downloading" ? ` ${Math.round(matchedTask.progress || 0)}%` : "";
+            primaryBtn = `<span class="badge blue num">正在转存夸克${pct}</span>`;
+          } else if (hasQuark) {
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="save-drive" data-rid="${esc(it.id)}" data-share="1">转存到夸克</button>`;
+          } else {
+            primaryBtn = `<button type="button" class="primary btn-sm" data-action="open-drive-bind" data-mode="quark">连接 夸克</button>`;
+          }
+        } else if (driveMode) {
           const hasDrive = driveMode === "quark" ? hasQuark : has115;
           if (matchedTask && matchedTask.status === "completed") {
             primaryBtn = `<span class="badge ok">已入库 ${driveName}</span>`;
@@ -3501,6 +3571,8 @@
       srcName: $("#src-name", dialogContent)?.value,
       srcUrl: $("#src-url", dialogContent)?.value,
       srcToken: $("#src-token", dialogContent)?.value,
+      srcOnlyVerified: $("#src-only-verified", dialogContent)?.checked,
+      editingSourceId: state.editingSourceId,
       impTitle: $("#imp-title", dialogContent)?.value,
       impMagnet: $("#imp-magnet", dialogContent)?.value,
       cd2Url: $("#cd2-url", dialogContent)?.value,
@@ -3538,6 +3610,79 @@
       const chk = $("#settings-douban-enabled", dialogContent);
       if (chk) chk.checked = snap.doubanEnabled;
     }
+    if (typeof snap.srcOnlyVerified === "boolean") {
+      const chk = $("#src-only-verified", dialogContent);
+      if (chk) chk.checked = snap.srcOnlyVerified;
+    }
+    if (typeof snap.editingSourceId === "string") {
+      state.editingSourceId = snap.editingSourceId;
+    }
+  }
+
+  function applySourceFormKindUi({ fromKindChange = false } = {}) {
+    const kindEl = $("#src-kind", dialogContent);
+    if (!kindEl) return;
+    const kind = kindEl.value;
+    const isPan = kind === "pansearch";
+    const token = $("#src-token", dialogContent);
+    const verifiedRow = $("#src-only-verified-row", dialogContent);
+    const url = $("#src-url", dialogContent);
+    const name = $("#src-name", dialogContent);
+    const label = $("#src-form-label", dialogContent);
+    const submit = $("#src-form-submit", dialogContent);
+    const cancel = $("#src-form-cancel", dialogContent);
+    if (token) token.hidden = isPan;
+    if (verifiedRow) verifiedRow.hidden = !isPan;
+    if (url) {
+      url.placeholder = isPan ? PANSEARCH_DEFAULT_URL : "https://...";
+      if (fromKindChange) {
+        if (isPan && (!url.value.trim() || url.dataset.autofilled === "1")) {
+          url.value = PANSEARCH_DEFAULT_URL;
+          url.dataset.autofilled = "1";
+        } else if (!isPan && url.dataset.autofilled === "1") {
+          url.value = "";
+          url.dataset.autofilled = "0";
+        }
+      }
+    }
+    if (name && fromKindChange) {
+      if (isPan && (!name.value.trim() || name.dataset.autofilled === "1")) {
+        name.value = PANSEARCH_DEFAULT_NAME;
+        name.dataset.autofilled = "1";
+      } else if (!isPan && name.dataset.autofilled === "1") {
+        name.value = "";
+        name.dataset.autofilled = "0";
+      }
+    }
+    if (label) label.textContent = state.editingSourceId ? "编辑片源" : "新增自定义片源";
+    if (submit) submit.textContent = state.editingSourceId ? "保存修改" : "保存片源";
+    if (cancel) cancel.hidden = !state.editingSourceId;
+  }
+
+  function fillSourceFormForEdit() {
+    const conn = findConnectionById(state.editingSourceId);
+    if (!conn) {
+      state.editingSourceId = "";
+      applySourceFormKindUi();
+      return;
+    }
+    const kindEl = $("#src-kind", dialogContent);
+    const nameEl = $("#src-name", dialogContent);
+    const urlEl = $("#src-url", dialogContent);
+    const tokenEl = $("#src-token", dialogContent);
+    const verifiedEl = $("#src-only-verified", dialogContent);
+    if (kindEl) kindEl.value = conn.kind;
+    if (nameEl) {
+      nameEl.value = conn.name || "";
+      nameEl.dataset.autofilled = "0";
+    }
+    if (urlEl) {
+      urlEl.value = conn.config?.url || (conn.kind === "pansearch" ? PANSEARCH_DEFAULT_URL : "");
+      urlEl.dataset.autofilled = "0";
+    }
+    if (tokenEl) tokenEl.value = "";
+    if (verifiedEl) verifiedEl.checked = pansearchOnlyVerified(conn.config);
+    applySourceFormKindUi();
   }
 
   function openSettingsDialog({ openAdvanced = false, focusDouban = false } = {}) {
@@ -3576,6 +3721,7 @@
     state.qr = null;
     state.folderReqSeq += 1;
     state.folderBrowser = null;
+    state.editingSourceId = "";
     if (!dialogEl.open || state.dialogClosing) return;
     state.dialogClosing = true;
     if (!fromPopstate) {
@@ -3771,19 +3917,28 @@ volumes:
 
     const sourceListHtml = sources.length
       ? sources
-          .map(
-            (s) => `
-          <li class="row-item">
+          .map((s) => {
+            const enabled = s.enabled !== false && s.enabled !== 0;
+            const verifiedHint =
+              s.kind === "pansearch"
+                ? `<span>·</span><span>${pansearchOnlyVerified(s.config) ? "仅已验证" : "含未验证"}</span>`
+                : "";
+            return `
+          <li class="row-item${enabled ? "" : " is-disabled"}">
             <div class="row-main">
               <div class="row-title">${esc(s.name)}</div>
-              <div class="row-sub"><span>${esc(s.kind.toUpperCase())}</span><span>·</span><span>${esc(s.config?.url || "")}</span></div>
+              <div class="row-sub"><span class="badge">${esc(sourceKindLabel(s.kind))}</span><span>${esc(s.config?.url || "")}</span>${verifiedHint}${
+                enabled ? "" : `<span class="badge warn">已停用</span>`
+              }</div>
             </div>
             <div class="row-actions">
               <button type="button" class="text-link" data-action="test-conn" data-cid="${esc(s.id)}">测试</button>
+              <button type="button" class="text-link" data-action="edit-conn" data-cid="${esc(s.id)}">编辑</button>
+              <button type="button" class="text-link" data-action="toggle-conn" data-cid="${esc(s.id)}">${enabled ? "停用" : "启用"}</button>
               <button type="button" class="text-link danger" data-action="del-conn" data-cid="${esc(s.id)}">删除</button>
             </div>
-          </li>`
-          )
+          </li>`;
+          })
           .join("")
       : `<div class="help">${d.has_source ? "当前已内置公开云端片源网关（开箱即用）；你也可以在下方添加私有片源接口。" : "还没有配置片源接口。"}</div>`;
 
@@ -3939,17 +4094,23 @@ volumes:
               <h4>片源接口</h4>
               <ul class="row-list">${sourceListHtml}</ul>
               <form id="add-source-form" class="stack">
-                <label class="field-label" for="src-kind">新增自定义片源</label>
+                <label class="field-label" id="src-form-label" for="src-kind">新增自定义片源</label>
                 <select id="src-kind" class="select">
                   <option value="gateway">云端搜索网关（推荐）</option>
                   <option value="alist">AList / OpenList</option>
                   <option value="json">JSON 订阅清单</option>
+                  <option value="pansearch">网盘搜索器（夸克）</option>
                 </select>
                 <input id="src-name" class="input" type="text" placeholder="名称，例如 我的片源" />
                 <input id="src-url" class="input" type="url" placeholder="https://..." required />
                 <input id="src-token" class="input" type="password" placeholder="访问令牌（可选）" />
+                <label class="toggle-row" id="src-only-verified-row" hidden>
+                  <input id="src-only-verified" type="checkbox" checked />
+                  <span>仅显示已验证有效链接</span>
+                </label>
                 <div class="btn-row">
-                  <button type="submit" class="primary btn-sm">保存片源</button>
+                  <button type="submit" id="src-form-submit" class="primary btn-sm">保存片源</button>
+                  <button type="button" id="src-form-cancel" class="ghost btn-sm" data-action="cancel-edit-conn" hidden>取消编辑</button>
                   <label class="ghost btn-sm" for="import-client-json">导入 client.json</label>
                   <input id="import-client-json" type="file" accept=".json,application/json" hidden />
                 </div>
@@ -4001,6 +4162,11 @@ volumes:
     `;
     if (draftSnap) {
       restoreSettingsFormDrafts(draftSnap);
+      applySourceFormKindUi();
+    } else if (state.editingSourceId) {
+      fillSourceFormForEdit();
+    } else {
+      applySourceFormKindUi();
     }
   }
 
@@ -4094,7 +4260,7 @@ volumes:
       state.searching = false;
       state.searchResults = res;
       for (const it of res?.items || []) {
-        if (it?.magnet && String(it.magnet).startsWith("magnet:?")) {
+        if (!isQuarkShareItem(it) && it?.magnet && String(it.magnet).startsWith("magnet:?")) {
           if (it.id) setCachedMagnet(it.id, it.magnet);
           if (!it.info_hash) {
             const h = extractMagnetHash(it.magnet);
@@ -4135,7 +4301,7 @@ volumes:
     if (cached && cached.startsWith("magnet:?")) return cached;
     const items = state.searchResults?.items || [];
     const hit = items.find((x) => x.id === rid);
-    if (hit && hit.magnet && String(hit.magnet).startsWith("magnet:?")) {
+    if (hit && !isQuarkShareItem(hit) && hit.magnet && String(hit.magnet).startsWith("magnet:?")) {
       setCachedMagnet(rid, hit.magnet);
       return hit.magnet;
     }
@@ -4194,6 +4360,7 @@ volumes:
     if (!filtered.length) return;
     const queue = [];
     for (const it of filtered) {
+      if (isQuarkShareItem(it)) continue;
       if (it.id && !getCachedMagnetSync(it.id)) {
         queue.push(it.id);
         if (queue.length >= 16) break;
@@ -4784,7 +4951,9 @@ volumes:
         }
       } else if (action === "save-115" || action === "save-drive") {
         const rid = btn.dataset.rid;
-        const driveName = driveUiName(state.data?.mode);
+        const hitPreview = (state.searchResults?.items || []).find((x) => x.id === rid);
+        const shareSave = btn.dataset.share === "1" || isQuarkShareItem(hitPreview);
+        const driveName = shareSave ? "夸克" : driveUiName(state.data?.mode);
         btn.disabled = true;
         const oldText = btn.textContent;
         btn.textContent = "提交中…";
@@ -4798,18 +4967,18 @@ volumes:
           if (btn.isConnected) {
             const badgeEl = document.createElement("span");
             badgeEl.className = "badge blue num";
-            badgeEl.textContent = `正在存 ${driveName}`;
+            badgeEl.textContent = shareSave ? "正在转存夸克" : `正在存 ${driveName}`;
             btn.replaceWith(badgeEl);
           }
           await loadState({ silent: true });
           refreshLiveSurfaces();
-          showToast(`已提交到 ${driveName} 离线下载`);
+          showToast(shareSave ? "已提交转存到夸克" : `已提交到 ${driveName} 离线下载`);
         } catch (err) {
           if (btn.isConnected) {
             btn.disabled = false;
             btn.textContent = oldText;
           }
-          showToast(sanitizeUserErrorMessage(err, `提交 ${driveName} 失败`));
+          showToast(sanitizeUserErrorMessage(err, shareSave ? "转存到夸克失败" : `提交 ${driveName} 失败`));
         }
       } else if (action === "copy-magnet") {
         const rid = btn.dataset.rid;
@@ -5037,10 +5206,45 @@ volumes:
         btn.disabled = true;
         try {
           await api(`/api/connections/${encodeURIComponent(btn.dataset.cid)}`, { method: "DELETE" });
+          if (state.editingSourceId === btn.dataset.cid) state.editingSourceId = "";
           await loadState({ silent: true });
           refreshLiveSurfaces();
           if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ openAdvanced: true, preserveDrafts: true });
           showToast("已删除连接");
+        } finally {
+          if (btn.isConnected) btn.disabled = false;
+        }
+      } else if (action === "edit-conn") {
+        state.editingSourceId = btn.dataset.cid || "";
+        if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ openAdvanced: true });
+        const urlInput = $("#src-url");
+        if (urlInput) urlInput.focus();
+      } else if (action === "cancel-edit-conn") {
+        state.editingSourceId = "";
+        if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ openAdvanced: true });
+      } else if (action === "toggle-conn") {
+        if (btn.disabled) return;
+        const conn = findConnectionById(btn.dataset.cid);
+        if (!conn) return;
+        btn.disabled = true;
+        const nextEnabled = !(conn.enabled !== false && conn.enabled !== 0);
+        try {
+          await api("/api/connections", {
+            method: "POST",
+            body: {
+              id: conn.id,
+              name: conn.name,
+              kind: conn.kind,
+              config: { ...(conn.config || {}) },
+              enabled: nextEnabled,
+            },
+          });
+          await loadState({ silent: true });
+          refreshLiveSurfaces();
+          if (dialogEl.open && !state.dialogClosing) renderSettingsDialog({ openAdvanced: true, preserveDrafts: true });
+          showToast(nextEnabled ? "片源已启用" : "片源已停用");
+        } catch (err) {
+          showToast(sanitizeUserErrorMessage(err, nextEnabled ? "启用片源失败" : "停用片源失败"));
         } finally {
           if (btn.isConnected) btn.disabled = false;
         }
@@ -5124,7 +5328,8 @@ volumes:
     if (!row) return;
     const btn = row.querySelector?.("[data-rid]");
     const rid = btn?.dataset?.rid;
-    if (rid && !getCachedMagnetSync(rid)) {
+    const hit = (state.searchResults?.items || []).find((x) => x.id === rid);
+    if (rid && !isQuarkShareItem(hit) && !getCachedMagnetSync(rid)) {
       resolveResourceMagnet(rid).catch(() => {});
     }
   };
@@ -5193,19 +5398,29 @@ volumes:
       const submitBtn = form.querySelector('[type="submit"]');
       if (submitBtn?.disabled) return;
       const kind = $("#src-kind").value;
-      const url = $("#src-url").value.trim();
+      const url = ($("#src-url").value.trim() || (kind === "pansearch" ? PANSEARCH_DEFAULT_URL : "")).trim();
       const token = $("#src-token").value.trim();
-      const name = $("#src-name").value.trim() || "默认片源";
+      const name =
+        $("#src-name").value.trim() || (kind === "pansearch" ? PANSEARCH_DEFAULT_NAME : "默认片源");
+      const editing = state.editingSourceId ? findConnectionById(state.editingSourceId) : null;
       const config = { url };
-      if (token) config.token = token;
-      if (kind === "alist") config.root = "/";
+      if (kind === "pansearch") {
+        config.only_verified = Boolean($("#src-only-verified")?.checked);
+      } else {
+        if (token) config.token = token;
+        if (kind === "alist") config.root = "/";
+      }
+      const enabled = editing ? editing.enabled !== false && editing.enabled !== 0 : true;
+      const body = { name, kind, config, enabled };
+      if (editing) body.id = editing.id;
       if (submitBtn) submitBtn.disabled = true;
       try {
-        await api("/api/connections", { method: "POST", body: { name, kind, config, enabled: true } });
+        await api("/api/connections", { method: "POST", body });
+        state.editingSourceId = "";
         await loadState({ silent: true });
         refreshLiveSurfaces();
         renderSettingsDialog({ openAdvanced: true });
-        showToast("片源已保存");
+        showToast(editing ? "片源已更新" : "片源已保存");
       } catch (err) {
         showToast(sanitizeUserErrorMessage(err, "片源保存失败"));
       } finally {
@@ -5273,6 +5488,10 @@ volumes:
   });
 
   document.addEventListener("change", async (e) => {
+    if (e.target.id === "src-kind") {
+      applySourceFormKindUi({ fromKindChange: true });
+      return;
+    }
     if (e.target.id === "qr-channel-select") {
       if ((state.qr?.kind || state.qrKind) === "quark") return;
       const nextChannel = e.target.value || "alipaymini";
