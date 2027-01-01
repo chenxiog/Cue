@@ -663,6 +663,217 @@ class GatewaySource:
         return norm_mag
 
 
+DEFAULT_PANSEARCH_URL = "https://pan.shurongshequ.com"
+_PANSEARCH_MAX_ITEMS = 50
+_PANSEARCH_MAX_BYTES = 2 * 1024 * 1024
+_PANSEARCH_TIMEOUT = httpx.Timeout(35.0, connect=8.0)
+
+
+def _coerce_bool(value, default: bool = True) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def normalize_pansearch_url(raw: str) -> str:
+    """Validate a pan-search base URL: HTTP(S) only, no credentials, query, or fragment."""
+    text = (raw or "").strip() or DEFAULT_PANSEARCH_URL
+    parsed = urlsplit(text)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+        or parsed.fragment
+        or parsed.query
+    ):
+        raise ValueError("网盘搜索地址须为不含凭据和查询参数的 HTTP(S) 地址")
+    path = parsed.path.rstrip("/")
+    return f"{parsed.scheme}://{parsed.netloc}{path}"
+
+
+def _pansearch_already_share(value: str) -> bool:
+    text = (value or "").strip()
+    if not text:
+        return False
+    low = text.lower()
+    return low.startswith("http") or "pan.quark.cn/s/" in low or "drive.quark.cn/s/" in low
+
+
+def _canonical_quark_share(value: str) -> str:
+    from .quark import parse_quark_share
+
+    _pwd_id, _passcode, canonical = parse_quark_share(value)
+    return canonical
+
+
+class PanSearchSource:
+    """Quark share searcher for pan.shurongshequ.com-compatible SSE endpoints."""
+
+    def __init__(self, config, http=None):
+        self.config = dict(config or {})
+        self.http = http or pooled_client()
+        self.base = normalize_pansearch_url(str(self.config.get("url") or DEFAULT_PANSEARCH_URL))
+        self.only_verified = _coerce_bool(self.config.get("only_verified"), True)
+
+    def _json(self, resp, msg="网盘搜索服务返回了非 JSON 响应，请检查服务地址"):
+        try:
+            obj = resp.json()
+        except json.JSONDecodeError:
+            raise ValueError(msg) from None
+        if not isinstance(obj, dict):
+            raise ValueError(msg)
+        return obj
+
+    def _request_error(self, exc: Exception, fallback: str) -> ValueError:
+        if isinstance(exc, httpx.TimeoutException):
+            return ValueError("网盘搜索超时，请稍后重试")
+        return ValueError(fallback)
+
+    def test(self):
+        url = f"{self.base}/api/other/local_search_check?title=test&is_type=0"
+        try:
+            response = self.http.get(url, timeout=_PANSEARCH_TIMEOUT)
+        except httpx.HTTPError as exc:
+            raise self._request_error(exc, "网盘搜索服务暂不可用，请检查服务地址") from None
+        if response.is_redirect:
+            raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
+        response.raise_for_status()
+        obj = self._json(response, "网盘搜索连通性检测响应异常，请检查服务地址")
+        if obj.get("code") != 200:
+            raise ValueError("网盘搜索服务连通性检测失败")
+        return True
+
+    def _keep_item(self, status: str) -> bool:
+        verified = status == "success"
+        if self.only_verified:
+            return verified
+        return status != "failed"
+
+    def _parse_sse_payload(self, line: str):
+        text = (line or "").strip()
+        if not text:
+            return None
+        if text.lower().startswith("data:"):
+            text = text[5:].strip()
+        if text == "[DONE]" or text.startswith("[DONE]"):
+            return "[DONE]"
+        if not text.startswith("{"):
+            return None
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError:
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def search(self, query):
+        q = (query or "").strip()
+        if not q:
+            return []
+        url = f"{self.base}/api/other/web_search?title={quote(q)}&is_type=0"
+        result: list[dict] = []
+        seen: set[str] = set()
+        nbytes = 0
+        try:
+            with self.http.stream(
+                "GET",
+                url,
+                timeout=_PANSEARCH_TIMEOUT,
+                headers={"Accept": "text/event-stream"},
+            ) as response:
+                if response.is_redirect:
+                    raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    nbytes += len((line or "").encode("utf-8", "ignore")) + 1
+                    if nbytes > _PANSEARCH_MAX_BYTES:
+                        break
+                    payload = self._parse_sse_payload(line)
+                    if payload == "[DONE]":
+                        break
+                    if not isinstance(payload, dict):
+                        continue
+                    title = str(payload.get("title") or "").strip()
+                    ref = str(payload.get("url") or "").strip()
+                    if not title or not ref or len(ref) > 8192:
+                        continue
+                    status = str(payload.get("verification_status") or "").strip().lower()
+                    if not self._keep_item(status):
+                        continue
+                    if ref in seen:
+                        continue
+                    seen.add(ref)
+                    parsed = parse_release(title)
+                    entry = {
+                        "title": (parsed.get("title") or title)[:200],
+                        "name": title[:500],
+                        "year": parsed.get("year"),
+                        "resolution": _safe_int(parsed.get("resolution"), 0),
+                        "size": 0,
+                        "format": "quark_share",
+                        "verified": status == "success",
+                        "ref": ref,
+                    }
+                    datetime_val = str(payload.get("datetime") or "").strip()
+                    if datetime_val:
+                        entry["datetime"] = datetime_val[:64]
+                    result.append(entry)
+                    if len(result) >= _PANSEARCH_MAX_ITEMS:
+                        break
+        except ValueError:
+            raise
+        except httpx.TimeoutException:
+            if result:
+                return result
+            raise ValueError("网盘搜索超时，请稍后重试") from None
+        except httpx.HTTPError:
+            if result:
+                return result
+            raise ValueError("网盘搜索暂不可用，请检查服务地址") from None
+        return result
+
+    def resolve(self, resource):
+        raw = str(
+            (resource or {}).get("ref")
+            or (resource or {}).get("url")
+            or (resource or {}).get("magnet")
+            or ""
+        ).strip()
+        title = str((resource or {}).get("title") or (resource or {}).get("name") or "").strip()
+        if not raw or len(raw) > 8192:
+            raise ValueError("夸克分享资源标识无效")
+        if _pansearch_already_share(raw):
+            return _canonical_quark_share(raw)
+        try:
+            response = self.http.post(
+                self.base + "/api/other/save_url",
+                json={"url": raw, "title": title},
+                timeout=_PANSEARCH_TIMEOUT,
+            )
+        except httpx.HTTPError as exc:
+            raise self._request_error(exc, "夸克分享链接解析失败，请稍后重试") from None
+        if response.is_redirect:
+            raise ValueError("网盘搜索地址发生重定向，请配置最终地址")
+        response.raise_for_status()
+        obj = self._json(response, "夸克分享链接解析响应异常，请稍后重试")
+        if obj.get("code") != 200:
+            raise ValueError("夸克分享链接解析失败，请稍后重试")
+        data = obj.get("data") if isinstance(obj.get("data"), dict) else {}
+        share = str(data.get("url") or obj.get("url") or "").strip()
+        if not share:
+            raise ValueError("网盘搜索未返回有效的夸克分享链接")
+        return _canonical_quark_share(share)
+
+
 def normalize(text):
     return re.sub(r"[^\w]|_", "", unicodedata.normalize("NFKC", text or "").casefold())
 
