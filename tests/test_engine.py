@@ -125,3 +125,100 @@ def test_visible_baseline_never_auto_downloads_old_items_that_reappear(tmp_path)
         "5": "waiting",
     }
     assert "公开可见" in s.subscription(sub["id"])["message"]
+
+
+def _quark_setup(tmp_path, remote):
+    from cinebridge.core import Store
+    from cinebridge.engine import Engine
+
+    s = Store(tmp_path)
+    c = s.save_connection(
+        {
+            "name": "夸克",
+            "kind": "quark",
+            "config": {"cookie": "__pus=x; __puus=y; ctoken=z", "root": "/Cue影音"},
+        }
+    )
+    t = s.enqueue("沙丘2", "magnet:?xt=urn:btih:" + "cd" * 20, c["id"], "/Cue影音/沙丘2")
+    return s, Engine(s, downloader_factory=lambda _conn: remote), t
+
+
+class QuarkRemote:
+    def __init__(self, submit_exc):
+        self.submit_exc = submit_exc
+        self.submissions = 0
+
+    def prepare(self, folder):
+        pass
+
+    def submit(self, magnet, folder):
+        self.submissions += 1
+        raise self.submit_exc
+
+    def status(self, info_hash, folder):
+        return {"status": "unknown", "progress": 0}
+
+    def media_files(self, folder):
+        return []
+
+    def close(self):
+        pass
+
+
+def test_engine_quark_timeout_submit_goes_to_needs_review(tmp_path):
+    from cinebridge.quark import QuarkUpstreamError
+
+    remote = QuarkRemote(QuarkUpstreamError("夸克服务请求超时，请稍后重试", 503))
+    s, e, t = _quark_setup(tmp_path, remote)
+    e.tick()
+    task = s.task(t["id"])
+    assert task["status"] == "needs_review"
+    assert "提交超时结果待核对" in task["message"]
+    e.tick()
+    assert remote.submissions == 1
+
+
+def test_engine_quark_disconnect_submit_goes_to_needs_review(tmp_path):
+    from cinebridge.quark import QuarkUpstreamError
+
+    remote = QuarkRemote(QuarkUpstreamError("暂时无法连接夸克服务，请检查网络后重试", 502))
+    s, e, t = _quark_setup(tmp_path, remote)
+    e.tick()
+    task = s.task(t["id"])
+    assert task["status"] == "needs_review"
+    assert "提交超时结果待核对" in task["message"]
+
+
+def test_engine_quark_explicit_upstream_error_is_failed_not_timeout(tmp_path):
+    from cinebridge.quark import QuarkUpstreamError
+
+    remote = QuarkRemote(QuarkUpstreamError("夸克服务暂时不可用，请稍后重试", 502))
+    s, e, t = _quark_setup(tmp_path, remote)
+    e.tick()
+    task = s.task(t["id"])
+    assert task["status"] == "failed"
+    assert "提交超时" not in task["message"]
+    assert "115" not in task["message"]
+    assert "暂时不可用" in task["message"]
+
+
+def test_engine_quark_parse_business_error_is_failed_with_reason(tmp_path):
+    remote = QuarkRemote(ValueError("夸克离线配额不足，请检查会员状态或等待额度重置"))
+    s, e, t = _quark_setup(tmp_path, remote)
+    e.tick()
+    task = s.task(t["id"])
+    assert task["status"] == "failed"
+    assert "配额不足" in task["message"]
+    assert "提交超时" not in task["message"]
+    assert "115 离线添加失败" not in task["message"]
+
+
+def test_engine_quark_parse_stage_failure_is_failed_not_timeout(tmp_path):
+    remote = QuarkRemote(ValueError("夸克未能解析该磁力，请稍后重试或改用分享链接"))
+    s, e, t = _quark_setup(tmp_path, remote)
+    e.tick()
+    task = s.task(t["id"])
+    assert task["status"] == "failed"
+    assert "未能解析" in task["message"]
+    assert "提交超时" not in task["message"]
+    assert "115" not in task["message"]

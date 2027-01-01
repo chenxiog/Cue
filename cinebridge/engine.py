@@ -21,11 +21,31 @@ from .connectors import (
 )
 from .core import is_safe_user_error, normalize_magnet
 from .p115 import P115AuthError, P115Direct
-from .quark import QuarkAuthError, QuarkDrive
+from .quark import QuarkAuthError, QuarkDrive, QuarkUpstreamError
 
 DRIVE_KINDS = ("p115", "cd2", "quark")
 DEFAULT_PUBLIC_GATEWAY = "https://cue-api.nyork.cn"
 BUILTIN_SOURCE_ID = "builtin-gateway"
+
+
+def _submit_fail_fallback(kind: str) -> str:
+    if kind == "p115":
+        return "115 离线添加失败，请检查配额或登录状态"
+    if kind == "quark":
+        return "夸克离线添加失败，请检查配额或登录状态"
+    return "离线添加失败，请检查配额或登录状态"
+
+
+def _submit_result_uncertain(exc: BaseException) -> bool:
+    """True when the remote may already have accepted the task."""
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, QuarkUpstreamError):
+        if int(getattr(exc, "status_code", 0) or 0) == 503:
+            return True
+        msg = str(exc)
+        return ("超时" in msg) or ("无法连接" in msg)
+    return True
 
 
 def _default_downloader(connection):
@@ -290,12 +310,20 @@ class Engine:
                 except Exception as exc:
                     if isinstance(exc, (P115AuthError, QuarkAuthError)):
                         self._report_auth_expired(str(exc))
+                    kind = connection.get("kind") if connection else ""
                     if is_safe_user_error(exc):
                         with self.lock:
                             self.store.update_task(
                                 task["id"],
                                 status="failed",
-                                message=str(exc).strip() or "115 离线添加失败，请检查配额或登录状态",
+                                message=str(exc).strip() or _submit_fail_fallback(kind),
+                            )
+                    elif isinstance(exc, QuarkUpstreamError) and not _submit_result_uncertain(exc):
+                        with self.lock:
+                            self.store.update_task(
+                                task["id"],
+                                status="failed",
+                                message=str(exc).strip() or _submit_fail_fallback(kind),
                             )
                     else:
                         with self.lock:

@@ -191,6 +191,9 @@ def test_quark_direct_adapter_magnet_share_list_and_status():
 
     drive.submit(SAMPLE_MAGNET, "/Cue影音")
     assert state["parsed"][0]["url"].startswith("magnet:?")
+    assert state["parsed"][0]["fid"] == ""
+    assert state["parsed"][0]["save_path"] == ""
+    assert "resource_hint" not in state["parsed"][0]
     assert state["submitted"][0]["token"] == "parse-token-m"
     assert state["submitted"][0]["pdir_fid"] == "dir-cue"
 
@@ -622,3 +625,235 @@ def test_fnos_requirements_include_locked_segno():
     fnos = (root / "packaging/fnos/requirements-fnos.txt").read_text()
     assert "segno==1.6.6" in lock
     assert "segno==1.6.6" in fnos
+
+
+def _wg_encrypt_payload(obj: dict) -> str:
+    from cinebridge.quark import wg_encrypt
+
+    return wg_encrypt(json.dumps(obj, ensure_ascii=False, separators=(",", ":")))
+
+
+def test_quark_drive_client_uses_pc_ua_origin_and_longer_timeout():
+    from cinebridge.quark import DRIVE_ORIGIN, PC_CLIENT_UA, QuarkDrive, _http_client
+
+    drive = QuarkDrive({"cookie": SAMPLE_COOKIE, "root": "/Cue影音"})
+    try:
+        assert drive.http.headers["user-agent"] == PC_CLIENT_UA
+        assert drive.http.headers["origin"] == DRIVE_ORIGIN
+        assert drive.http.timeout.read == 30.0
+        assert "quark-cloud-drive/2.5.20" in drive.http.headers["user-agent"]
+    finally:
+        drive.close()
+
+    qr_client = _http_client(host_hint="uop.quark.cn")
+    drive_client = _http_client(SAMPLE_COOKIE, host_hint="drive.quark.cn")
+    try:
+        assert qr_client.headers["origin"] == DRIVE_ORIGIN
+        assert drive_client.headers["user-agent"] == PC_CLIENT_UA
+        assert drive_client.headers["origin"] == DRIVE_ORIGIN
+        assert drive_client.timeout.read == 30.0
+    finally:
+        qr_client.close()
+        drive_client.close()
+
+
+def test_quark_offline_parse_payload_and_flat_or_nested_response(monkeypatch):
+    from cinebridge.quark import QuarkDrive
+
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda _seconds: None)
+    state: dict = {"mode": "nested"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/file/sort"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"fid": "dir-cue", "file_name": "Cue影音", "dir": True, "file_type": 0}],
+                        "_total": 1,
+                    },
+                },
+            )
+        if path.endswith("/offline/download/parse"):
+            payload = _wg_decrypt(request.content.decode())
+            state.setdefault("parsed", []).append(payload)
+            parsed = {
+                "token": "flat-or-nested-token",
+                "finished": True,
+                "title": "Dune",
+                "files": [{"file_no": 0, "file_name": "Dune.2160p.mkv", "size": 1}],
+            }
+            if state["mode"] == "nested":
+                return httpx.Response(200, json={"code": 0, "data": parsed})
+            body = {"code": 0, **parsed}
+            return httpx.Response(200, json=body)
+        if path.endswith("/offline/download/submit"):
+            payload = _wg_decrypt(request.content.decode())
+            state.setdefault("submitted", []).append(payload)
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "off-task-flat"}})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    parsed = state["parsed"][0]
+    assert parsed["fid"] == ""
+    assert parsed["save_path"] == ""
+    assert "resource_hint" not in parsed
+    assert parsed["url"].startswith("magnet:?")
+    assert state["submitted"][0]["token"] == "flat-or-nested-token"
+
+    state["mode"] = "flat"
+    drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert state["submitted"][1]["token"] == "flat-or-nested-token"
+    assert state["submitted"][1]["title"] == "Dune"
+
+
+def test_quark_offline_parse_polls_five_times_every_two_seconds(monkeypatch):
+    from cinebridge.quark import OFFLINE_PARSE_ATTEMPTS, OFFLINE_PARSE_INTERVAL, QuarkDrive
+
+    sleeps: list[float] = []
+    monkeypatch.setattr("cinebridge.quark.time.sleep", lambda seconds: sleeps.append(seconds))
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        if path.endswith("/file/sort"):
+            return httpx.Response(200, json={"code": 0, "data": {"list": [], "_total": 0}})
+        if path.endswith("/file") and request.method == "POST":
+            return httpx.Response(200, json={"code": 0, "data": {"fid": "dir-cue"}})
+        if path.endswith("/offline/download/parse"):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                return httpx.Response(200, json={"code": 0, "data": {"finished": False}})
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "token": "late-token",
+                    "finished": True,
+                    "title": "Dune",
+                    "files": [{"file_no": 1}],
+                },
+            )
+        if path.endswith("/offline/download/submit"):
+            payload = _wg_decrypt(request.content.decode())
+            assert payload["token"] == "late-token"
+            return httpx.Response(200, json={"code": 0, "data": {"task_id": "off-late"}})
+        raise AssertionError(f"Unexpected URL: {request.url}")
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    assert calls["n"] == 3
+    assert sleeps == [OFFLINE_PARSE_INTERVAL, OFFLINE_PARSE_INTERVAL]
+    assert OFFLINE_PARSE_ATTEMPTS == 5
+    assert OFFLINE_PARSE_INTERVAL == 2.0
+
+
+def test_quark_parse_json_accepts_content_encoding_wg():
+    from cinebridge.quark import QuarkDrive
+
+    encrypted = _wg_encrypt_payload(
+        {
+            "code": 0,
+            "data": {
+                "nickname": "加密影迷",
+                "total_capacity": 10,
+                "use_capacity": 1,
+            },
+        }
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=encrypted.encode("ascii"),
+            headers={"Content-Encoding": "wg", "Content-Type": "text/plain"},
+        )
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    info = drive.user_info()
+    assert info["account"] == "加密影迷"
+
+
+@pytest.mark.parametrize(
+    "status,payload,headers,expect",
+    [
+        (400, {"code": 32003, "message": "capacity limit"}, {}, "空间不足"),
+        (400, {"code": 32007, "message": "offline quota exceeded"}, {}, "配额"),
+        (409, {"code": 0, "message": "任务已存在"}, {}, "任务已存在"),
+        (400, {"code": 41001, "message": "磁力链接无效，无法解析"}, {}, "无法解析"),
+        (400, {"code": 32005, "message": "file too large"}, {}, "过大"),
+        (
+            400,
+            {"code": 32003, "message": "capacity limit cookie=__pus=pus_secret_aaa"},
+            {},
+            "空间不足",
+        ),
+    ],
+)
+def test_quark_4xx_json_business_errors_are_value_errors(status, payload, headers, expect):
+    from cinebridge.quark import QuarkDrive, QuarkUpstreamError
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json=payload, headers=headers)
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ValueError) as caught:
+        drive.user_info()
+    err = caught.value
+    assert not isinstance(err, QuarkUpstreamError)
+    text = str(err)
+    assert expect in text
+    assert "pus_secret_aaa" not in text
+    assert "cookie=" not in text.lower()
+    assert SAMPLE_COOKIE not in text
+
+
+def test_quark_4xx_wg_encrypted_business_error_is_preserved():
+    from cinebridge.quark import QuarkDrive
+
+    encrypted = _wg_encrypt_payload({"code": 32007, "message": "本月离线配额已用完"})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/file/sort"):
+            return httpx.Response(
+                200,
+                json={
+                    "code": 0,
+                    "data": {
+                        "list": [{"fid": "dir-cue", "file_name": "Cue影音", "dir": True, "file_type": 0}],
+                        "_total": 1,
+                    },
+                },
+            )
+        return httpx.Response(
+            400,
+            content=encrypted.encode("ascii"),
+            headers={"X-U-Content-Encoding": "wg"},
+        )
+
+    drive = QuarkDrive(
+        {"cookie": SAMPLE_COOKIE, "root": "/Cue影音"},
+        http=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    with pytest.raises(ValueError) as caught:
+        drive.submit(SAMPLE_MAGNET, "/Cue影音")
+    text = str(caught.value)
+    assert "配额" in text
+    assert "32007" in text or "本月离线配额已用完" in text
+    assert "提交超时" not in text
+    assert "pus_secret_aaa" not in text
