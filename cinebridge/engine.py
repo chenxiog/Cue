@@ -16,10 +16,11 @@ from .connectors import (
     DoubanSource,
     GatewaySource,
     JsonSource,
+    PanSearchSource,
     choose_candidate,
     safe_poster_url,
 )
-from .core import is_safe_user_error, normalize_magnet
+from .core import canonical_resource_link, is_safe_user_error
 from .p115 import P115AuthError, P115Direct
 from .quark import QuarkAuthError, QuarkDrive, QuarkUpstreamError, _safe_quark_text
 
@@ -114,9 +115,12 @@ class Engine:
         }
 
     def source(self, connection):
-        return {"alist": AlistSource, "json": JsonSource, "gateway": GatewaySource}[connection["kind"]](
-            connection["config"]
-        )
+        return {
+            "alist": AlistSource,
+            "json": JsonSource,
+            "gateway": GatewaySource,
+            "pansearch": PanSearchSource,
+        }[connection["kind"]](connection["config"])
 
     def search(self, query):
         results = self.store.imported_resources(query)
@@ -135,7 +139,13 @@ class Engine:
         cache_key = (
             q_clean.casefold(),
             tuple(
-                (c["id"], c["kind"], c["config"].get("url", ""), c["config"].get("root", ""))
+                (
+                    c["id"],
+                    c["kind"],
+                    c["config"].get("url", ""),
+                    c["config"].get("root", ""),
+                    str(c["config"].get("only_verified", "")),
+                )
                 for c in active_sources
             ),
         )
@@ -206,8 +216,8 @@ class Engine:
         if not item:
             raise ValueError("资源不存在，请重新搜索")
         if item.get("magnet"):
-            norm_mag, _ = normalize_magnet(item["magnet"])
-            return norm_mag
+            canonical, _ = canonical_resource_link(item["magnet"])
+            return canonical
         if item.get("source_id") == BUILTIN_SOURCE_ID:
             c = self._builtin_source_conn()
         else:
@@ -219,7 +229,7 @@ class Engine:
             raw_magnet = source.resolve(item)
         finally:
             source.http.close()
-        magnet, h = normalize_magnet(raw_magnet)
+        magnet, h = canonical_resource_link(raw_magnet)
         self.store.update_resource_magnet(rid, magnet)
         with self.lock:
             for _, items in self._search_cache.values():
@@ -229,10 +239,27 @@ class Engine:
                         cached_item["info_hash"] = h
         return magnet
 
+    @staticmethod
+    def _is_quark_share_resource(item) -> bool:
+        if not item:
+            return False
+        if item.get("format") == "quark_share":
+            return True
+        from .quark import looks_like_share
+
+        return looks_like_share(str(item.get("magnet") or ""))
+
     def enqueue_resource(self, rid, downloader_id=""):
+        item = self.store.resource(rid)
+        is_share = self._is_quark_share_resource(item)
         if not downloader_id:
             choices = [c for c in self.store.connections() if c["kind"] in DRIVE_KINDS and c["enabled"]]
-            if choices:
+            if is_share:
+                quarks = [c for c in choices if c["kind"] == "quark"]
+                if not quarks:
+                    raise ValueError("夸克分享链接仅支持转存到夸克网盘")
+                downloader_id = quarks[0]["id"]
+            elif choices:
                 mode = self.store.get_setting("mode", "")
                 if mode == "quark":
                     quarks = [c for c in choices if c["kind"] == "quark"]
@@ -241,10 +268,11 @@ class Engine:
                     # Prefer native p115 over cd2 if both exist
                     p115s = [c for c in choices if c["kind"] == "p115"]
                     downloader_id = (p115s[0] if p115s else choices[0])["id"]
-        item = self.store.resource(rid)
         c = self.store.connection(downloader_id, private=True)
         if not item or not c or c["kind"] not in DRIVE_KINDS or not c["enabled"]:
             raise ValueError("请选择有效资源和已启用的网盘连接")
+        if is_share and c["kind"] != "quark":
+            raise ValueError("夸克分享链接仅支持转存到夸克网盘")
         return self.store.enqueue(item["title"], self.resolve(rid), c["id"], c["config"].get("root", "/Cue影音"))
 
     def enqueue_share(self, share_url, title="", downloader_id=""):

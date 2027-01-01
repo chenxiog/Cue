@@ -277,6 +277,19 @@ def magnet_hash(value):
     return h
 
 
+def canonical_resource_link(value: str) -> tuple[str, str]:
+    """Return a canonical magnet or Quark share URL plus its stable info-hash."""
+    try:
+        return normalize_magnet(value)
+    except ValueError as magnet_exc:
+        from .quark import looks_like_share, parse_quark_share, share_info_hash
+
+        if not looks_like_share(value):
+            raise magnet_exc
+        pwd_id, _passcode, canonical = parse_quark_share(value)
+        return canonical, share_info_hash(pwd_id)
+
+
 def torrent_magnet(data):
     if len(data) > 8 * 1024 * 1024:
         raise ValueError("种子文件超过 8 MiB")
@@ -622,7 +635,7 @@ class Store:
 
         cid = obj.get("id") or uuid.uuid4().hex
         kind = obj["kind"]
-        if kind not in ("alist", "json", "cd2", "gateway", "p115", "quark"):
+        if kind not in ("alist", "json", "cd2", "gateway", "p115", "quark", "pansearch"):
             raise ValueError("未知连接类型")
         with self.write_db() as db:
             config = dict(obj.get("config", {}))
@@ -634,7 +647,7 @@ class Store:
                         for field in ("cookie", "account", "uid"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
-                    else:
+                    elif kind != "pansearch":
                         for field in ("token",) if kind == "gateway" else ("token", "username", "password"):
                             if not config.get(field):
                                 config[field] = old["config"].get(field, "")
@@ -647,6 +660,13 @@ class Store:
                     raise ValueError("请先扫码或粘贴夸克 Cookie 登录")
                 config["root"] = normalize_cloud_path(config.get("root"), default="/Cue影音")
             else:
+                if kind == "pansearch":
+                    from .connectors import _coerce_bool, normalize_pansearch_url
+
+                    if set(config) - {"url", "only_verified"}:
+                        raise ValueError("不支持的网盘搜索配置字段")
+                    config["url"] = normalize_pansearch_url(str(config.get("url") or ""))
+                    config["only_verified"] = _coerce_bool(config.get("only_verified"), True)
                 url = urlsplit(config.get("url", ""))
                 if (
                     url.scheme not in ("http", "https")
@@ -658,7 +678,7 @@ class Store:
                     raise ValueError("连接地址须为 HTTP(S)，凭据请填写在令牌字段")
                 if kind == "gateway" and (url.scheme != "https" or url.query or set(config) - {"url", "token"}):
                     raise ValueError("云端网关须使用 HTTPS，仅填写网关地址和访问令牌")
-                if kind in ("alist", "cd2") and url.query:
+                if kind in ("alist", "cd2", "pansearch") and url.query:
                     raise ValueError("服务地址不能包含查询参数")
                 if kind == "cd2" and "root" in config:
                     config["root"] = normalize_cloud_path(config.get("root"), default="/")
@@ -719,15 +739,7 @@ class Store:
             db.execute("DELETE FROM connections WHERE id=?", (cid,))
 
     def enqueue(self, title, magnet, downloader_id, root):
-        try:
-            canonical_magnet, h = normalize_magnet(magnet)
-        except ValueError:
-            from .quark import looks_like_share, parse_quark_share, share_info_hash
-
-            if not looks_like_share(magnet):
-                raise
-            _pwd_id, _passcode, canonical_magnet = parse_quark_share(magnet)
-            h = share_info_hash(_pwd_id)
+        canonical_magnet, h = canonical_resource_link(magnet)
         if not isinstance(root, str) or not root.startswith("/") or ".." in root.split("/") or "\\" in root:
             raise ValueError("目标目录须为绝对云盘路径")
         norm_root = normalize_cloud_path(root, default="/")
@@ -883,9 +895,9 @@ class Store:
     def _prepare_resource(item, source_id, now):
         value = dict(item, source_id=source_id)
         raw_mag = value.get("magnet")
-        if isinstance(raw_mag, str) and raw_mag.strip()[:8].lower() == "magnet:?":
+        if isinstance(raw_mag, str) and raw_mag.strip():
             with contextlib.suppress(ValueError):
-                norm_mag, h = normalize_magnet(raw_mag)
+                norm_mag, h = canonical_resource_link(raw_mag)
                 value["magnet"] = norm_mag
                 value["info_hash"] = h
         rid = hashlib.sha256((source_id + "\n" + json.dumps(item, sort_keys=True)).encode()).hexdigest()[:24]
@@ -957,7 +969,7 @@ class Store:
             return cur.rowcount
 
     def update_resource_magnet(self, rid, magnet):
-        norm_mag, h = normalize_magnet(magnet)
+        norm_mag, h = canonical_resource_link(magnet)
         if self.demo_mode:
             with self._demo_lock:
                 entry = self._demo_resources.get(rid)

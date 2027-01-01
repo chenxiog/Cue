@@ -43,7 +43,6 @@ from .core import (
     is_safe_user_error,
     is_trusted_proxy_ip,
     is_usable_lan_host,
-    magnet_hash,
     normalize_cloud_path,
     normalize_magnet,
     parse_host_header,
@@ -391,8 +390,8 @@ class Model(BaseModel):
 class Connection(Model):
     id: str | None = None
     name: str = Field(min_length=1, max_length=100)
-    kind: Literal["alist", "json", "cd2", "gateway", "p115", "quark"]
-    config: dict[str, str]
+    kind: Literal["alist", "json", "cd2", "gateway", "p115", "quark", "pansearch"]
+    config: dict[str, str | bool]
     enabled: bool = True
 
 
@@ -510,9 +509,11 @@ def create_app(
     env_src_url = (os.environ.get("CUE_SOURCE_URL") or "").strip()
     if not is_demo and env_src_url and not [c for c in store.connections() if c["kind"] not in DRIVE_KINDS]:
         env_kind = (os.environ.get("CUE_SOURCE_KIND") or "gateway").strip().lower()
-        if env_kind in ("gateway", "alist", "json"):
+        if env_kind in ("gateway", "alist", "json", "pansearch"):
             cfg = {"url": env_src_url}
-            if os.environ.get("CUE_SOURCE_TOKEN"):
+            if env_kind == "pansearch":
+                cfg["only_verified"] = True
+            elif os.environ.get("CUE_SOURCE_TOKEN"):
                 cfg["token"] = os.environ["CUE_SOURCE_TOKEN"].strip()
             if env_kind == "alist":
                 cfg["root"] = os.environ.get("CUE_SOURCE_ROOT", "/").strip() or "/"
@@ -928,6 +929,11 @@ def create_app(
             if set(cfg) - {"cookie", "root", "account", "uid"}:
                 raise ValueError("不支持的夸克配置字段")
             cfg["root"] = normalize_cloud_path(cfg.get("root"), default="/Cue影音")
+        elif body.kind == "pansearch":
+            if set(cfg) - {"url", "only_verified"}:
+                raise ValueError("不支持的网盘搜索配置字段")
+            if "only_verified" not in cfg:
+                cfg["only_verified"] = True
         else:
             if set(cfg) - {"url", "token", "root", "strip_prefix", "username", "password"}:
                 raise ValueError("不支持的连接配置字段")
@@ -969,6 +975,9 @@ def create_app(
                 entries = adapter.ls(c["config"].get("root", "/"))
                 return {"ok": True, "message": f"目录可读，共 {len(entries)} 个条目；写入能力在下载时验证"}
             adapter = engine.source(c)
+            if hasattr(adapter, "test"):
+                adapter.test()
+                return {"ok": True, "message": "网盘搜索服务可访问"}
             adapter.search("__cinebridge_connection_test__")
             return {"ok": True, "message": "资源源可访问"}
         except QuarkUpstreamError:
@@ -1014,7 +1023,10 @@ def create_app(
     def resolve_resource(rid: str):
         try:
             mag = engine.resolve(rid)
-            return {"magnet": mag, "info_hash": magnet_hash(mag)}
+            from .core import canonical_resource_link
+
+            canonical, info_hash = canonical_resource_link(mag)
+            return {"magnet": canonical, "info_hash": info_hash}
         except Exception as exc:
             if is_safe_user_error(exc):
                 raise ValueError(str(exc)) from None
