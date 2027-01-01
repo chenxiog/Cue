@@ -1098,6 +1098,15 @@ input[type="search"]::-webkit-search-results-decoration {
   color: #ff8780;
 }
 
+.badge.quark {
+  background: rgba(255, 122, 69, 0.16);
+  color: #ffb089;
+}
+
+.row-item.is-disabled {
+  opacity: 0.62;
+}
+
 .empty-row {
   padding: 30px 0;
   color: var(--ink-soft);
@@ -1318,6 +1327,13 @@ dialog::backdrop {
   font-size: 13.5px;
   color: var(--ink);
   cursor: pointer;
+}
+
+.toggle-row[hidden],
+.input[hidden],
+.ghost[hidden],
+button[hidden] {
+  display: none !important;
 }
 
 .mode-panel {
